@@ -1286,18 +1286,78 @@ async function clickAt(page, x, y, { button = "left", count = 1 } = {}) {
 
 let inactivityInterval = null;
 
+/**
+ * Agent tabs whose puppeteer connection dropped before the reaper closed them.
+ * The tab itself is still open in the browser (a CDP add-on such as
+ * cloakbrowser keeps its tabs across a dropped client), and page.close() on
+ * the dead handle does nothing, so the tab is closed by its real target id on
+ * a fresh connection. Keyed by real target id; retried on later ticks while
+ * the browser is unreachable.
+ */
+const orphanedTabs = new Map();
+const ORPHAN_CLOSE_ATTEMPTS = 20; // 20 ticks x 30 s = 10 min of retries
+
+function queueOrphanClose(state) {
+  const rid = realTargetId(state);
+  if (!rid || orphanedTabs.has(rid)) return;
+  orphanedTabs.set(rid, { targetId: state.targetId, backend: state.backend, attempts: 0, busy: false });
+}
+
+async function closeOrphanedTab(rid, entry) {
+  entry.busy = true;
+  entry.attempts += 1;
+  try {
+    const manager = await getBrowserManager();
+    const found = await manager.attachToExistingTarget(rid, {
+      allowedBackends: new Set([String(entry.backend || "").toLowerCase()])
+    });
+    if (found?.page && !found.page.isClosed()) {
+      await found.page.close();
+      orphanedTabs.delete(rid);
+      console.error(`🧹  devtools target ${entry.targetId}: closed tab ${rid} on ${entry.backend} left open by a dropped connection`);
+      return;
+    }
+    // Every searched browser said the tab does not exist: nothing left to close.
+    if (found && found.notFound === true) {
+      orphanedTabs.delete(rid);
+      return;
+    }
+  } catch {
+    // browser unreachable right now; retried on a later tick
+  } finally {
+    entry.busy = false;
+  }
+  if (entry.attempts >= ORPHAN_CLOSE_ATTEMPTS) {
+    orphanedTabs.delete(rid);
+    console.error(`⚠️  devtools target ${entry.targetId}: gave up closing tab ${rid} on ${entry.backend} after its connection dropped`);
+  }
+}
+
 export function runInactivityTick(now = Date.now()) {
   for (const [targetId, state] of [...registry.entries()]) {
-    if (state.page.isClosed()) {
+    // A dropped connection makes puppeteer report the page closed although the
+    // tab is still open in the browser. Keep such agent handles (a later call
+    // re-binds them, see rebindAfterReconnect) and let the idle timeout close
+    // the real tab; forgetting them here orphaned the tab for good.
+    const lost = !state.adopted && connectionLost(state);
+    if (state.page.isClosed() && !lost) {
       registry.forget(targetId);
       continue;
     }
     const lastActive = new Date(state.lastActiveAt).getTime();
     if (now - lastActive >= INACTIVITY_TIMEOUT_MS) {
       devtoolsCounters.targetsInactivityClosed += 1;
-      // Adopted handles are only released (never closes the user's real tab).
-      registry.retire(targetId, "inactivity");
+      if (lost) {
+        registry.retire(targetId, "inactivity", { closePage: false });
+        queueOrphanClose(state);
+      } else {
+        // Adopted handles are only released (never closes the user's real tab).
+        registry.retire(targetId, "inactivity");
+      }
     }
+  }
+  for (const [rid, entry] of orphanedTabs) {
+    if (!entry.busy) void closeOrphanedTab(rid, entry);
   }
   registry.sweepTombstones(now);
   pruneLastUsedBackends();

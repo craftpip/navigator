@@ -948,6 +948,58 @@ describe("handleDevtoolsToolCall", () => {
     expect(agentClose).toHaveBeenCalled();
   });
 
+  it("inactivity cleanup closes an agent tab whose connection dropped, by its real id on a fresh connection", async () => {
+    // The add-on connection drops after createTarget: puppeteer then reports
+    // the page closed and page.close() on the dead handle does nothing, but
+    // the tab is still open in the browser. It must still be closed when idle.
+    let connected = true;
+    let closedFlag = false;
+    const deadClose = vi.fn().mockResolvedValue(undefined);
+    const agentPage = {
+      goto: vi.fn().mockResolvedValue(undefined),
+      url: vi.fn().mockReturnValue("https://example.com/animated"),
+      title: vi.fn().mockResolvedValue(""),
+      isClosed: vi.fn(() => closedFlag),
+      on: vi.fn(),
+      close: deadClose,
+      target: () => ({ _targetId: "REAL-ORPHAN-1" }),
+      browser: () => ({ connected }),
+    };
+    const freshClose = vi.fn().mockResolvedValue(undefined);
+    const freshPage = { isClosed: vi.fn().mockReturnValue(false), close: freshClose };
+    const attachToExistingTarget = vi.fn().mockResolvedValue({ page: freshPage, backend: "cloakbrowser" });
+    getBrowserManager.mockResolvedValue({
+      config: {
+        enableDevtoolsMcp: true,
+        devtoolsBackend: "cloakbrowser",
+        defaultBackend: "cloakbrowser",
+        navWaitUntil: "domcontentloaded",
+        browserOpTimeoutMs: 60000,
+      },
+      _effectiveAddOns: vi.fn().mockReturnValue([]),
+      newPage: vi.fn().mockResolvedValue(agentPage),
+      attachToExistingTarget,
+    });
+
+    const { handleDevtoolsToolCall, runInactivityTick } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "orphan-agent-tab" });
+
+    // Connection drops: the handle now looks closed.
+    connected = false;
+    closedFlag = true;
+
+    // Before the timeout nothing is closed yet.
+    runInactivityTick(Date.now());
+    expect(attachToExistingTarget).not.toHaveBeenCalled();
+
+    // Past the timeout the real tab is re-attached by its browser id and closed.
+    runInactivityTick(Date.now() + 6 * 60 * 1000);
+    await vi.waitFor(() => expect(freshClose).toHaveBeenCalled());
+    expect(attachToExistingTarget).toHaveBeenCalledWith("REAL-ORPHAN-1", expect.objectContaining({ allowedBackends: expect.any(Set) }));
+    const listing = await handleDevtoolsToolCall("Target.getTargets", {});
+    expect(listing.targets.some((t) => t.targetId === "orphan-agent-tab")).toBe(false);
+  });
+
   it("releaseTargetsByBackend closes agent targets and releases adopted tabs, other backends untouched", async () => {
     const agentPage = {
       goto: vi.fn().mockResolvedValue(undefined),
