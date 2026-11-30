@@ -1,6 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -39,6 +41,12 @@ export class VncManager {
     this.display = options.display || ":99";
     this.vncPort = options.vncPort || 1995;
     this.novncPort = options.novncPort || 1996;
+    // Plan 85 fix 5: x11vnc used to run `-nopw` on every interface. Without a
+    // password it now binds loopback only — websockify (noVNC) runs in the
+    // same container and dials localhost:<vncPort>, so the browser viewer keeps
+    // working. Setting VNC_PASSWORD opts into direct VNC on all interfaces,
+    // password-protected.
+    this.vncPassword = options.vncPassword !== undefined ? String(options.vncPassword || "") : String(process.env.VNC_PASSWORD || "");
     this.ownedPids = new Map();
     this.status = "stopped";
     this.steps = [];
@@ -77,6 +85,25 @@ export class VncManager {
       }
     });
     return proc;
+  }
+
+  /**
+   * x11vnc argv. No password → `-localhost -nopw` (loopback only). With
+   * VNC_PASSWORD → listen on all interfaces with `-passwdfile rm:<file>`: the
+   * password is written to a 0600 temp file x11vnc deletes after reading, so
+   * it never appears in the process list.
+   */
+  buildX11vncArgs({ writePasswordFile = (password) => this.writePasswordFile(password) } = {}) {
+    const args = ["-display", this.display, "-rfbport", String(this.vncPort), "-forever", "-shared"];
+    if (!this.vncPassword) return [...args, "-localhost", "-nopw"];
+    return [...args, "-passwdfile", `rm:${writePasswordFile(this.vncPassword)}`];
+  }
+
+  writePasswordFile(password) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "navigator-vnc-"));
+    const file = path.join(dir, "passwd");
+    fs.writeFileSync(file, `${password}\n`, { mode: 0o600 });
+    return file;
   }
 
   async waitFor(probe, label, timeoutMs = 15000) {
@@ -170,11 +197,7 @@ export class VncManager {
 
     if (!(await this.probeTcp(this.vncPort))) {
       this.spawnProcess("fluxbox", "fluxbox", []);
-      this.spawnProcess("x11vnc", "x11vnc", [
-        "-display", this.display,
-        "-rfbport", String(this.vncPort),
-        "-forever", "-shared", "-nopw"
-      ]);
+      this.spawnProcess("x11vnc", "x11vnc", this.buildX11vncArgs());
     } else {
       await this.adoptProcess("x11vnc", `x11vnc.*-rfbport ${this.vncPort}`);
       this.addStep(`x11vnc already listening on :${this.vncPort}`);
@@ -193,7 +216,8 @@ export class VncManager {
       this.spawnProcess("websockify", "websockify", [
         "--web=/usr/share/novnc/",
         String(this.novncPort),
-        `localhost:${this.vncPort}`
+        // IPv4 loopback explicitly: x11vnc -localhost binds 127.0.0.1.
+        `127.0.0.1:${this.vncPort}`
       ]);
     } else {
       await this.adoptProcess("websockify", `websockify.* ${this.novncPort} `);

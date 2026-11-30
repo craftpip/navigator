@@ -15,6 +15,10 @@ const SEARCH_EDITOR_KEYS = [
   "TAVILY_API_KEY",
   "FIRECRAWL_API_KEY",
 ];
+/** Anchor id for a settings group's heading row. */
+function groupAnchor(label) {
+  return `group-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+}
 const TOP_ALIGNED_KEYS = new Set(["BROWSERS", "POST_PROCESSOR_MODELS", "SEARCH_ENABLED_ENGINES"]);
 
 function Manage({ config, health, reload }) {
@@ -128,6 +132,16 @@ function Manage({ config, health, reload }) {
         normalizeDraftValue(entry, rawFor(entry)),
       ),
   );
+  // Browsers that paired (relay) but are not in the saved BROWSERS yet: the
+  // health sync above adds them to the draft, which makes BROWSERS an unsaved
+  // change. Say so, or it reads as a change nobody made.
+  const savedBrowserNames = new Set(
+    parseBrowsersEntries(rawFor({ key: "BROWSERS" }) || "[]").map((e) => String(e.name || "").toLowerCase()),
+  );
+  const detectedUnsaved = parseBrowsersEntries(draft.BROWSERS || "[]")
+    .map((e) => String(e.name || ""))
+    .filter((name) => name && !savedBrowserNames.has(name.toLowerCase()) &&
+      (health?.browsers || []).some((b) => b?.configured === false && String(b.name).toLowerCase() === name.toLowerCase()));
   const availableEngines = config.availableEngines || config.engines || [];
   const engineIds = new Set(availableEngines.map((engine) => engine.id));
   const invalidCount = (config.schema || []).filter(
@@ -199,7 +213,7 @@ function Manage({ config, health, reload }) {
               : setMessage("No changes to save.")
           }
         >
-          Save changes{invalidCount ? ` (${invalidCount} invalid)` : ""}
+          Save changes{invalidCount ? ` (${invalidCount} invalid)` : changed.length ? ` (${changed.length})` : ""}
         </button>
         <button
           className="button"
@@ -223,6 +237,26 @@ function Manage({ config, health, reload }) {
             : message}
         </span>
       </div>
+      {detectedUnsaved.length > 0 && (
+        <p className="manage-detected" role="status">
+          {detectedUnsaved.length === 1 ? "1 paired browser is" : `${detectedUnsaved.length} paired browsers are`} not in BROWSERS yet
+          ({detectedUnsaved.join(", ")}), so {detectedUnsaved.length === 1 ? "it was" : "they were"} added to the browser list below.
+          Save changes to keep {detectedUnsaved.length === 1 ? "it" : "them"}, or remove {detectedUnsaved.length === 1 ? "it" : "them"} there.
+        </p>
+      )}
+      {configLoaded && groupedSchema.length > 1 && (
+        <nav className="manage-index" aria-label="Setting groups">
+          {groupedSchema.map((group) => (
+            <a key={group.label} href={`#${groupAnchor(group.label)}`} onClick={(event) => {
+              event.preventDefault();
+              document.getElementById(groupAnchor(group.label))?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}>
+              {group.label}
+              <small>{group.entries.length}</small>
+            </a>
+          ))}
+        </nav>
+      )}
       {configLoaded ? (
       <div className="manage-table-wrap">
         <table className="manage-table">
@@ -296,7 +330,7 @@ function FragmentRows({
     return (
       <>
         {heading && (
-          <tr className="section">
+          <tr className="section" id={groupAnchor(label)}>
             <td colSpan="5">
               <span className="manage-section-blue">{label}</span>
               <small>{detail}</small>
@@ -330,7 +364,7 @@ function FragmentRows({
   return (
     <>
       {heading && (
-        <tr className="section">
+        <tr className="section" id={groupAnchor(label)}>
           <td colSpan="5">
             <span className="manage-section-blue">{label}</span>
             <small>{detail}</small>

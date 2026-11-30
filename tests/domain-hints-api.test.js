@@ -311,6 +311,23 @@ describe("domain hints API", () => {
       expect(searchMod.browserOpenAndExtract.mock.calls[0][0].hintOverride).toEqual(candidate);
     });
 
+    it("takes the candidate from a POST body (the console test pane; plan 92 B6)", async () => {
+      searchMod.browserOpenAndExtract.mockReset();
+      searchMod.browserOpenAndExtract.mockResolvedValue({ title: "Example", url: "https://example.com", text: "Hello world", links: [], tables: [] });
+      const candidate = { domain: "example.com", pathPattern: "/**", script: `return { text: "${"x".repeat(9000)}" };` };
+      const { status } = await jsonRequest("/extract?url=https://example.com", { method: "POST", body: JSON.stringify({ hint: candidate }) });
+      expect(status).toBe(200);
+      expect(searchMod.browserOpenAndExtract.mock.calls[0][0].hintOverride).toEqual(candidate);
+    });
+
+    it("rejects an invalid POSTed candidate before navigating", async () => {
+      searchMod.browserOpenAndExtract.mockClear();
+      const { status, body } = await jsonRequest("/extract?url=https://example.com", { method: "POST", body: JSON.stringify({ hint: { waitForSelector: "a[" } }) });
+      expect(status).toBe(400);
+      expect(body.error).toBe("invalid hint");
+      expect(searchMod.browserOpenAndExtract).not.toHaveBeenCalled();
+    });
+
     it("calls without hintOverride when no hint param is given", async () => {
       searchMod.browserOpenAndExtract.mockReset();
       searchMod.browserOpenAndExtract.mockResolvedValue({

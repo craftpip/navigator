@@ -10,6 +10,7 @@ import { Manage } from "./pages/manage/index.jsx";
 import { Hints } from "./pages/hints/index.jsx";
 import { StatusView, buildFeed } from "./pages/status/index.jsx";
 import { Tools } from "./pages/tools/index.jsx";
+import { Settings } from "./v2/settings/index.jsx";
 
 const POLL_MS = 2000;
 
@@ -81,14 +82,26 @@ function App() {
         }
         return;
       }
-      try {
-        const [health, stats, config, logPayload, activity] = await Promise.all([
-          request("/health"),
-          request("/stats"),
-          request("/console/config"),
-          request("/console/logs?n=20"),
-          request(`/stats/activity?since=${feedSince.current}&sinceOps=${feedOpsSince.current}&limit=100&pageOps=1`),
-        ]);
+      // Each part loads on its own: one failing request (a 403 on
+      // /console/config, a slow /stats) keeps its last good value and is
+      // named in `errors`, instead of marking the whole dashboard offline.
+      const parts = {
+        health: "/health",
+        stats: "/stats",
+        config: "/console/config",
+        logs: "/console/logs?n=20",
+        activity: `/stats/activity?since=${feedSince.current}&sinceOps=${feedOpsSince.current}&limit=100&pageOps=1`,
+      };
+      const names = Object.keys(parts);
+      const settled = await Promise.allSettled(names.map((name) => request(parts[name])));
+      const got = {};
+      const errors = {};
+      settled.forEach((result, index) => {
+        if (result.status === "fulfilled") got[names[index]] = result.value;
+        else errors[names[index]] = result.reason?.message || "Request failed";
+      });
+      if (got.activity) {
+        const activity = got.activity;
         setFeed((current) => {
           const merged = [...current];
           for (const row of buildFeed(activity.entries, activity.pageOps)) {
@@ -104,23 +117,33 @@ function App() {
         for (const op of activity.pageOps || []) {
           feedOpsSince.current = Math.max(feedOpsSince.current, Number(op.id) || 0);
         }
-        setSnapshot({
+      }
+      setSnapshot((current) => {
+        const health = got.health ?? current.health;
+        const stats = got.stats ?? current.stats;
+        const config = got.config ?? current.config;
+        const logs = got.logs || got.stats
+          ? mergeErrorLogs(got.logs?.entries || current.logEntries || [], stats?.requests?.recentErrors || [])
+          : current.logs;
+        return {
           health,
           stats,
           config,
-          logs: mergeErrorLogs(logPayload.entries || [], stats.requests?.recentErrors || []),
-          ok: true,
-        });
+          logs,
+          logEntries: got.logs?.entries || current.logEntries,
+          errors,
+          ok: Boolean(got.health),
+        };
+      });
+      if (got.stats || got.health) {
         setHistory((current) => ({
-          memory: [...current.memory, stats.memory?.rss || 0].slice(-60),
-          slots: [...current.slots, health.pageLimiter?.inUse || 0].slice(-60),
+          memory: [...current.memory, got.stats?.memory?.rss ?? current.memory.at(-1) ?? 0].slice(-60),
+          slots: [...current.slots, got.health?.pageLimiter?.inUse ?? current.slots.at(-1) ?? 0].slice(-60),
           requests: [
             ...current.requests,
-            stats.requests?.byPeriod?.["5m"]?.total || 0,
+            got.stats?.requests?.byPeriod?.["5m"]?.total ?? current.requests.at(-1) ?? 0,
           ].slice(-60),
         }));
-      } catch {
-        setSnapshot((current) => ({ ...current, ok: false }));
       }
     } finally {
       if (full) setReady(true);
@@ -195,23 +218,9 @@ function App() {
       toggleVnc={toggleVnc}
       vncBusy={vncBusy}
     >
-      {mode === "status" ? (
-        <StatusView
-          snapshot={snapshot}
-          ready={ready}
-          history={history}
-          toggleVnc={toggleVnc}
-          vncBusy={vncBusy}
-          feed={feed}
-          trend={trend}
-          trendRange={trendRange}
-          trendError={trendError}
-          setTrendRange={changeTrendRange}
-          engine={trendEngine}
-          setEngine={changeTrendEngine}
-          reload={load}
-        />
-      ) : mode === "manage" ? (
+      {mode === "manage" ? (
+        <Settings config={snapshot.config || {}} health={snapshot.health || {}} reload={load} />
+      ) : mode === "manageClassic" ? (
         <Manage config={snapshot.config || {}} health={snapshot.health || {}} reload={load} />
       ) : mode === "tools" ? (
         <Tools />

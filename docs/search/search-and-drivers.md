@@ -35,11 +35,21 @@ resultSelectors
 searchUrl(query)   // browser engines
 search({ query, limit })  // API engines
 submit(page, query)
-extract(page)
+extract(page, { query, limit })
 assertNotBlocked(page)
 ```
 
 `ApiSearchDriver` fixes API metadata. `BrowserSearchDriver` implements common navigation, result-selector polling, before/after block checks, and result tagging. DOM extractor functions execute inside the loaded SERP and return `{ results, directAnswers }`.
+
+### Decoy pages and the relevance guard
+
+Some engines answer suspected automation with a **decoy page**: normal result markup filled with results that have nothing to do with the query. Bing does this, and before the guard it was recorded as a successful search. `BrowserSearchDriver.extract(page, { query, limit })` now checks the extracted results against the query: fewer than 40% of results mentioning any query term (words of 3+ characters, operators such as `site:`/`-term` and common stopwords removed) throws `… returned results unrelated to the query (decoy page served to suspected bot traffic)`. The route records a failure and `select_best` falls back. With no query, or no usable terms (e.g. `ai`), the check is skipped.
+
+Pages that show a challenge instead of results ("Verifying your request…", CAPTCHA, unusual traffic) are blocks. Navigator does not try to get past them; it fails the route quickly so another engine answers.
+
+### Redirected result links
+
+Google (`/goto`) and Brave (`/go/v1#token`) hide result URLs behind opaque redirects. `src/engines/redirect.js` provides the shared lookup (`lookupRedirect`: one plain GET with `redirect: "manual"`, no cookies, 4 s timeout) and `mapWithConcurrency`. A link that does not resolve is dropped, so a result never points back at the search engine.
 
 ## Engine Matrix
 
@@ -79,13 +89,13 @@ Uses `https://www.google.com/search?q=...&hl=en&udm=14`. Results come from `#sea
 
 ### Bing
 
-Uses `https://www.bing.com/search?q=...`, parses `#b_results li.b_algo`, and optionally returns answer-card content. CAPTCHA, unusual-traffic, human-verification, and `/sorry/` text are treated as blocks.
+Bing serves a decoy page to a browser that jumps straight to `/search` as a top-level navigation; a search started from a Bing page gets real results. The driver therefore lands on `https://www.bing.com/` when the window is not already on Bing, then navigates to `https://www.bing.com/search?q=...` from inside the page (`location.assign`), the way the search box submits. It parses `#b_results li.b_algo`, skips ad rows (`.b_ad`) and any link that still points at bing.com after unwrapping `/ck/a`, and optionally returns answer-card content. CAPTCHA, unusual-traffic, human-verification, and `/sorry/` text are treated as blocks.
 
 ### Brave, Mojeek, Startpage, and Yahoo
 
-- Brave parses `#results` web snippets and its standalone AI response.
+- Brave parses `#results` web snippets and its standalone AI response. Result anchors are `/go/v1#<token>` redirects: in a browser they 302 cross-origin (unreadable), while a plain request without Brave's cookies returns a "Check this link before continuing" page whose `a.destination` names the target. The driver looks up only `limit + 2` links (concurrency 5) and uses the title link, not a sitelink.
 - Mojeek parses `.results-standard li` and infobox text, with title/body block checks.
-- Startpage parses normal result links and wiki quick information. Its `withNavigationRetry()` wrapper retries only navigation-context errors up to two times because Startpage can navigate just after load.
+- Startpage parses normal result links and wiki quick information. Startpage may answer with a "Verifying your request…" proof-of-work wall, which is treated as a block. Its `withNavigationRetry()` wrapper retries only navigation-context errors up to two times because Startpage can navigate just after load.
 - Yahoo parses qualifying `#web ol li` rows, excluding related-search cards, and returns its direct-answer cards.
 
 ## Result Cleanup

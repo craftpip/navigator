@@ -60,8 +60,15 @@ if [ "${ENABLE_VNC:-0}" = "1" ]; then
     sleep 0.1
   done
   fluxbox >/tmp/fluxbox.log 2>&1 &
-  x11vnc -display "$DISPLAY" -rfbport "${VNC_PORT:-1995}" -forever -shared -nopw >/tmp/x11vnc.log 2>&1 &
-  websockify --web=/usr/share/novnc/ "${NOVNC_PORT:-1996}" "localhost:${VNC_PORT:-1995}" >/tmp/novnc.log 2>&1 &
+  # Same policy as src/vnc-manager.js (plan 85): no VNC_PASSWORD -> loopback only
+  # (noVNC's websockify below dials it locally); with a password -> all interfaces.
+  if [ -n "${VNC_PASSWORD:-}" ]; then
+    VNC_PASSFILE=$(mktemp) && chmod 600 "$VNC_PASSFILE" && printf '%s\n' "$VNC_PASSWORD" >"$VNC_PASSFILE"
+    x11vnc -display "$DISPLAY" -rfbport "${VNC_PORT:-1995}" -forever -shared -passwdfile "rm:$VNC_PASSFILE" >/tmp/x11vnc.log 2>&1 &
+  else
+    x11vnc -display "$DISPLAY" -rfbport "${VNC_PORT:-1995}" -forever -shared -localhost -nopw >/tmp/x11vnc.log 2>&1 &
+  fi
+  websockify --web=/usr/share/novnc/ "${NOVNC_PORT:-1996}" "127.0.0.1:${VNC_PORT:-1995}" >/tmp/novnc.log 2>&1 &
 fi
 
 # Ensure node_modules matches package.json (handles branch switches, stale volumes)

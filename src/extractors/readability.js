@@ -2,21 +2,27 @@
  * ReadabilityExtractor — Readability → markdown.
  *
  * Parses the article with Mozilla Readability, converts to markdown.
- * Falls back to full-page htmlToMarkdown when Readability under-extracts
- * compared to browser text.
+ *
+ * This extractor has no fallback of its own. Under-extraction is judged in
+ * one place — ExtractorChain's coverage check (extractors/index.js) — which
+ * compares the output with the page's VISIBLE text (after skip selectors) and
+ * falls through to html_to_markdown with an extractorNote saying why. (An
+ * earlier internal check compared against raw browserText, which counts
+ * nav/footer, so it replaced most news articles with the whole body under the
+ * readability_to_markdown label.)
  */
 import { Readability, htmlToMarkdown, toLines, buildCleanText, cleanWhitespace } from "./helpers.js";
 
 export const FORMAT = "readability_to_markdown";
 
 export async function extract(doc, context) {
-  const { url, fallbackTitle, browserText } = context;
+  const { url, fallbackTitle } = context;
 
   let article = null;
   try {
     // Readability strips nodes from the document it parses. Give it a clone
-    // so the full-body fallback below (and any later extractor in the
-    // pipeline's fallback chain) still sees the whole page.
+    // so later extractors in the pipeline's fallback chain still see the
+    // whole page.
     const reader = new Readability(doc.cloneNode(true));
     article = reader.parse();
   } catch {
@@ -26,22 +32,6 @@ export async function extract(doc, context) {
   if (!article?.textContent?.trim()) return null;
 
   const articleLines = toLines(article.textContent);
-
-  // When Readability extracts far less than the browser rendered, the page
-  // may rely on JS that Readability can't follow. Fall back to full body markdown.
-  if (browserText) {
-    const articleLen = article.textContent.trim().length;
-    const browserLen = browserText.trim().length;
-    if (browserLen > articleLen * 1.5 && browserLen - articleLen > 200) {
-      const fullMarkdown = htmlToMarkdown(doc.body.innerHTML, { baseUrl: url });
-      return {
-        title: cleanWhitespace(article.title || fallbackTitle || ""),
-        url,
-        text: fullMarkdown,
-        textOriginalLength: fullMarkdown.length
-      };
-    }
-  }
 
   // Prefer article.content (HTML) → markdown for structure preservation.
   if (article.content) {

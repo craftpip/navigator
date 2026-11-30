@@ -1,43 +1,58 @@
+/**
+ * Tab grouping for automation-created tabs: each window gets its own
+ * collapsed "Navigator: <browser name>" group, and a tab is only ever grouped
+ * within the window it already lives in (chrome.tabs.group with a group from
+ * another window MOVES the tab there — plan 86).
+ */
 var TabIsolation = (function() {
   var NAVIGATOR_PREFIX = 'Navigator';
 
-  function ensureGroup(windowId, callback) {
+  function groupName(browserName) {
+    return NAVIGATOR_PREFIX + ': ' + (browserName || 'Chrome');
+  }
+
+  /** Existing navigator group in `windowId`, or null. callback(groupId|null, name) */
+  function findGroup(windowId, callback) {
     Config.getBrowserName(function(browserName) {
-      var expectedName = NAVIGATOR_PREFIX + ': ' + (browserName || 'Chrome');
+      var expectedName = groupName(browserName);
       chrome.tabGroups.query({ windowId: windowId }, function(groups) {
-        if (chrome.runtime.lastError || !groups) { callback(null); return; }
+        if (chrome.runtime.lastError || !groups) { callback(null, expectedName); return; }
         var existing = CDPUtils.findGroupByName(groups, expectedName) ||
-          CDPUtils.findGroupByName(groups, expectedName.replace(/:.*$/, ''));
-        if (existing) { callback(existing.id); return; }
-        chrome.tabs.group({ createProperties: { windowId: windowId } }, function(groupId) {
-          if (chrome.runtime.lastError || !groupId) { callback(null); return; }
-          chrome.tabGroups.update(groupId, {
-            title: expectedName,
-            color: CDPUtils.getGroupColor(),
-            collapsed: true
-          }, function() {
-            if (chrome.runtime.lastError) {
-              Logger.warn('[TabIsolation] Failed to set group title:', chrome.runtime.lastError.message);
-            }
-            callback(groupId);
-          });
-        });
+          CDPUtils.findGroupByName(groups, NAVIGATOR_PREFIX);
+        callback(existing ? existing.id : null, expectedName);
       });
     });
   }
 
+  function collapse(groupId, props) {
+    chrome.tabGroups.update(groupId, Object.assign({ collapsed: true }, props || {}), function() {
+      if (chrome.runtime.lastError) {
+        Logger.warn('[TabIsolation] Failed to update group:', chrome.runtime.lastError.message);
+      }
+    });
+  }
+
   function groupTab(tabId, callback) {
-    if (!chrome.tabGroups) { callback && callback(); return; }
+    var done = function() { if (callback) callback(); };
+    if (!chrome.tabGroups) { done(); return; }
     chrome.tabs.get(tabId, function(tab) {
-      if (chrome.runtime.lastError || !tab) { callback && callback(); return; }
+      if (chrome.runtime.lastError || !tab) { done(); return; }
       var windowId = tab.windowId;
-      ensureGroup(windowId, function(groupId) {
-        if (!groupId) { callback && callback(); return; }
-        chrome.tabs.group({ tabIds: tabId, groupId: groupId }, function() {
+      findGroup(windowId, function(groupId, name) {
+        // A new group must be created WITH the tab (tabIds is required) and
+        // pinned to the tab's window.
+        var opts = groupId
+          ? { tabIds: tabId, groupId: groupId }
+          : { tabIds: tabId, createProperties: { windowId: windowId } };
+        chrome.tabs.group(opts, function(resultGroupId) {
           if (chrome.runtime.lastError) {
             Logger.warn('[TabIsolation] Failed to group tab:', tabId, chrome.runtime.lastError.message);
+            done();
+            return;
           }
-          callback && callback();
+          var id = groupId || resultGroupId;
+          if (id) collapse(id, groupId ? null : { title: name, color: CDPUtils.getGroupColor() });
+          done();
         });
       });
     });
@@ -49,7 +64,7 @@ var TabIsolation = (function() {
 
   return {
     NAVIGATOR_PREFIX: NAVIGATOR_PREFIX,
-    ensureGroup: ensureGroup,
+    findGroup: findGroup,
     groupTab: groupTab,
     isolate: isolate
   };

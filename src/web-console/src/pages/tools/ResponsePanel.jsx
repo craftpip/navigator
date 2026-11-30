@@ -1,16 +1,33 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { renderMarkdown } from "../../markdown.js";
 import { Spinner } from "../../components/ui.jsx";
+
+/**
+ * Shows an SVG returned by web_page_svg as an <img> from a blob URL — never as
+ * markup. The SVG carries content copied from the captured page (hybrid mode
+ * embeds the page's own HTML), and markup injected into the console would run
+ * that page's handlers with access to the console's MCP key (plan 90 C1). An
+ * SVG loaded as an image runs no script and cannot reach the console's DOM.
+ */
+function SvgPreview({ svg, className = "svg-preview", title }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [svg]);
+  return (
+    <div className={className} title={title}>
+      {src ? <img src={src} alt={title || "SVG preview"} /> : null}
+    </div>
+  );
+}
 
 export function ResponsePanel({ response, toolName }) {
   const [viewMode, setViewMode] = useState("html");
 
   const renderedHtml = useMemo(() => renderMarkdown(response.output), [response.output]);
   const htmlProps = useMemo(() => ({ __html: renderedHtml }), [renderedHtml]);
-  const svgHtmlObjects = useMemo(
-    () => (response.svgs || []).map((s) => ({ __html: s })),
-    [response.svgs],
-  );
   const isSvgTool = toolName === "web_page_svg" && (response.svgs || []).length > 0;
   const svgPreviewSegments = useMemo(() => {
     if (!isSvgTool) return null;
@@ -23,20 +40,6 @@ export function ResponsePanel({ response, toolName }) {
     }
     return parts;
   }, [response.output, response.svgs, isSvgTool]);
-  const fallbackPreviewHtml = useMemo(() => {
-    if (!isSvgTool || svgPreviewSegments) return null;
-    let html = renderedHtml;
-    let replaced = false;
-    (response.svgs || []).forEach((svg) => {
-      const repl = `<div class="svg-preview svg-preview--inline">${svg}</div>`;
-      const next = html.replace(/<pre><code class="language-svg">[\s\S]*?<\/code><\/pre>/, repl);
-      if (next !== html) {
-        html = next;
-        replaced = true;
-      }
-    });
-    return replaced ? html : null;
-  }, [renderedHtml, response.svgs, isSvgTool, svgPreviewSegments]);
 
   const downloadSvg = (svgString, index) => {
     const blob = new Blob([svgString], { type: "image/svg+xml" });
@@ -103,9 +106,8 @@ export function ResponsePanel({ response, toolName }) {
                     >
                       Download SVG
                     </button>
-                    <div
-                      className="svg-preview"
-                      dangerouslySetInnerHTML={svgHtmlObjects[idx]}
+                    <SvgPreview
+                      svg={response.svgs[idx]}
                       title={`SVG preview ${idx + 1} — ${response.svgs[idx].length.toLocaleString()} chars`}
                     />
                   </div>
@@ -113,8 +115,6 @@ export function ResponsePanel({ response, toolName }) {
               </Fragment>
             ))}
           </div>
-        ) : fallbackPreviewHtml ? (
-          <div className="response-html" dangerouslySetInnerHTML={{ __html: fallbackPreviewHtml }} />
         ) : (
           <div className="response-html" dangerouslySetInnerHTML={htmlProps} />
         )
@@ -130,7 +130,7 @@ export function ResponsePanel({ response, toolName }) {
         />
       ))}
       {/* In preview mode the SVG is already rendered inline where the ```svg block was — hide the duplicate bottom preview only when inline succeeded */}
-      {isSvgTool && viewMode === "html" && (svgPreviewSegments || fallbackPreviewHtml) ? null : (
+      {isSvgTool && viewMode === "html" && svgPreviewSegments ? null : (
         (response.svgs || []).map((svgString, index) => (
           <div key={`svg-${index}`} className="svg-preview-wrap">
             <button
@@ -140,9 +140,8 @@ export function ResponsePanel({ response, toolName }) {
             >
               Download SVG
             </button>
-            <div
-              className="svg-preview"
-              dangerouslySetInnerHTML={svgHtmlObjects[index]}
+            <SvgPreview
+              svg={svgString}
               title={`SVG preview ${index + 1} — ${svgString.length.toLocaleString()} chars`}
             />
           </div>

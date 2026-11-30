@@ -2,6 +2,11 @@ var ConnectionManager = (function() {
   var _connection = null;
   var _listeners = [];
   var _intentionalDisconnect = false;
+  // The server the live/attempted connection belongs to (raw user input as
+  // dialed) and the candidate URL that actually opened. Session tokens are
+  // saved/cleared under Config.serverKey(_currentServerUrl) only (plan 86).
+  var _currentServerUrl = '';
+  var _currentWsUrl = '';
 
   // Close codes navigator's relay sends — mirror of RelayCloseCode in
   // navigator's src/relay-server.js, which documents each one. Every 4xxx
@@ -15,7 +20,9 @@ var ConnectionManager = (function() {
     NAME_COLLISION: 4006, // drop the token, stop (name is a direct-CDP browser)
     HELLO_TIMEOUT: 4007,  // transient: reconnect with backoff
     PROTOCOL_ERROR: 4008, // transient: reconnect with backoff
-    SUPERSEDED: 4009      // another connection took this pairing: stop
+    SUPERSEDED: 4009,     // another connection took this pairing: stop
+    PAIRING_BUSY: 4010,   // another pairing for this name is pending: back off
+    RATE_LIMITED: 4011    // too many PIN attempts/requests: back off
   };
 
   function isServerVerdict(code) {
@@ -99,32 +106,44 @@ var ConnectionManager = (function() {
     Config.clearPendingConnecting();
   }
 
-  function buildCandidateUrls(raw) {
+  /**
+   * Candidate relay URLs for what the user typed, in dial order.
+   *
+   * Never downgrade (plan 86): an explicit wss:// or https:// is dialed
+   * as-is with NO plaintext fallback — the session token must not be sent
+   * in the clear because a TLS handshake failed. An explicit ws:// / http://
+   * may still try the secure alternative. A bare host tries wss then ws,
+   * unless this browser already reached that server securely (`secure`
+   * true), in which case only wss is tried.
+   *
+   * @param {string} raw     server URL or host[:port] as the user typed it
+   * @param {boolean} secure this server was reached over wss before
+   */
+  function buildCandidateUrls(raw, secure) {
     var input = String(raw || '').trim();
     if (!input) return [];
-    // If user already gave a full URL with scheme, use it as-is (ensure /relay)
     if (input.indexOf('://') !== -1) {
       var url = input.replace(/\/+$/, '');
-      if (url.indexOf('/relay') === -1) {
-        url = url.replace(/\/$/, '') + '/relay';
-      }
-      // Also try the alternative scheme as fallback
+      // Append /relay only when the PATH lacks it — checking the whole URL
+      // matched hosts like "relay.example.com" and dialed the wrong path.
+      var rest = url.substring(url.indexOf('://') + 3);
+      var slash = rest.indexOf('/');
+      var path = slash === -1 ? '' : rest.substring(slash);
+      if (path.indexOf('/relay') === -1) url = url + '/relay';
+      var lower = url.toLowerCase();
       var alt = null;
-      if (url.indexOf('wss://') === 0) alt = 'ws://' + url.substring(6);
-      else if (url.indexOf('ws://') === 0) alt = 'wss://' + url.substring(5);
-      else if (url.indexOf('https://') === 0) alt = 'http://' + url.substring(8);
-      else if (url.indexOf('http://') === 0) alt = 'https://' + url.substring(7);
+      if (lower.indexOf('ws://') === 0) alt = 'wss://' + url.substring(5);
+      else if (lower.indexOf('http://') === 0) alt = 'https://' + url.substring(7);
       return alt ? [url, alt] : [url];
     }
     // Bare host[:port] — strip any path the user pasted. Navigator's relay
     // listens on 1994, so entering only a host must still reach that server.
     var hostPort = input.split('/')[0].trim();
-    // Remove any trailing colon
     hostPort = hostPort.replace(/:+$/, '');
     if (!hostPort) return [];
-    if (hostPort.indexOf(':') === -1) hostPort += ':1994';
-    // Try secured first, then non-secured
-    return ['wss://' + hostPort + '/relay', 'ws://' + hostPort + '/relay'];
+    if (!/:\d+$/.test(hostPort)) hostPort += ':1994';
+    var secured = 'wss://' + hostPort + '/relay';
+    return secure ? [secured] : [secured, 'ws://' + hostPort + '/relay'];
   }
 
   function connect(options, callback) {
@@ -137,8 +156,10 @@ var ConnectionManager = (function() {
     Config.getServerUrl(function(serverUrl) {
       Config.getBrowserName(function(browserName) {
         Config.getBrowserDescription(function(browserDescription) {
-        Config.getSessionToken(function(sessionToken) {
-          var rawUrl = options.serverUrl || serverUrl;
+        var rawUrl = options.serverUrl || serverUrl;
+        // Only the token issued by THIS server is ever presented to it.
+        Config.getSessionTokenFor(rawUrl, function(sessionToken) {
+        Config.getSecureServers(function(secureServers) {
           if (!rawUrl) {
             Logger.error('[Connection] No relay URL configured');
             State.setLastError('No relay server URL configured — open the extension popup and set it');
@@ -149,7 +170,10 @@ var ConnectionManager = (function() {
             return;
           }
 
-          var candidates = buildCandidateUrls(rawUrl);
+          _currentServerUrl = rawUrl;
+          _currentWsUrl = '';
+          State.setSessionToken(sessionToken || null);
+          var candidates = buildCandidateUrls(rawUrl, !!secureServers[Config.serverKey(rawUrl)]);
           if (!candidates.length) {
             candidates = [String(rawUrl).trim()];
           }
@@ -221,6 +245,7 @@ var ConnectionManager = (function() {
               opened = true;
               clearTimeout(fallbackTimer);
               Logger.info('[Connection] WebSocket open via', wsUrl);
+              _currentWsUrl = wsUrl;
               State.setLastError(null);
               // Remember the successful URL (so next connect tries it first)
               Config.saveServerUrl(rawUrl);
@@ -291,6 +316,7 @@ var ConnectionManager = (function() {
           }
 
           tryNext();
+        });
         });
         });
       });
@@ -413,7 +439,8 @@ var ConnectionManager = (function() {
       // Stale/invalid session token — clear it and pair with a fresh PIN.
       Logger.warn('[Connection] Server rejected: bad session token');
       State.setConnecting(false);
-      Config.clearSessionToken(function() {
+      // Only THIS server's token is wrong — pairings with other servers stay.
+      Config.clearSessionTokenFor(_currentServerUrl, function() {
         State.setSessionToken(null);
       });
       State.setPairing(true);
@@ -440,7 +467,7 @@ var ConnectionManager = (function() {
           : '[Connection] This browser was forgotten by the server');
       State.setConnecting(false);
       State.setConnected(false);
-      Config.clearSessionToken(function() {
+      Config.clearSessionTokenFor(_currentServerUrl, function() {
         State.setSessionToken(null);
       });
       State.setPairing(false);
@@ -486,6 +513,15 @@ var ConnectionManager = (function() {
       return;
     }
 
+    if (event.code === CloseCode.PAIRING_BUSY || event.code === CloseCode.RATE_LIMITED) {
+      // Server-side pairing throttle (plan 84): keep the backoff reconnect
+      // below, but tell the user why pairing isn't progressing.
+      State.setLastError(event.code === CloseCode.RATE_LIMITED
+        ? 'Too many pairing attempts — navigator paused pairing for this browser; retrying shortly'
+        : 'Another pairing for this browser name is already waiting for a PIN in navigator — retrying shortly');
+      notify({ type: 'connection-status-changed' });
+    }
+
     // Everything else — a dropped socket, a navigator restart, a transient
     // handshake failure (HELLO_TIMEOUT / PROTOCOL_ERROR) — reconnects.
     State.setConnecting(false);
@@ -522,8 +558,11 @@ var ConnectionManager = (function() {
         startHeartbeat();
         if (message.sessionToken) {
           State.setSessionToken(message.sessionToken);
-          Config.saveSessionToken(message.sessionToken);
+          Config.saveSessionTokenFor(_currentServerUrl, message.sessionToken);
         }
+        // Authenticated over TLS: from now on a bare-host entry for this
+        // server never falls back to plaintext ws:// (plan 86).
+        if (/^wss:\/\//i.test(_currentWsUrl)) Config.markSecureServer(_currentServerUrl);
         TabList.refresh();
         notify({ type: 'stateUpdate', connected: true });
         break;
@@ -591,6 +630,7 @@ var ConnectionManager = (function() {
     keepalive: keepalive,
     isIdle: isIdle,
     CloseCode: CloseCode,
+    buildCandidateUrls: buildCandidateUrls,
     get: get
   };
 })();

@@ -57,34 +57,154 @@ var Mapper = (function() {
   }
 
   // ---------- input dispatch helpers ----------
+  //
+  // WebDriver BiDi input.performActions rules (spec §input):
+  //   - every input source has a STRING id, unique per source type; the id
+  //     keeps its input state (pressed keys/buttons) across calls, so each
+  //     source type gets one fixed id and never shares it with another type;
+  //   - pointer/wheel `origin` is the string "viewport" (or "pointer", or an
+  //     element origin object) — never { type: 'viewport' };
+  //   - pointer/wheel coordinates and deltas are integers;
+  //   - a key action's `value` is a single code point / grapheme: named keys
+  //     use the WebDriver key code points below, printable keys their text.
 
-  var MOUSE_BUTTONS = { none: 0, left: 0, middle: 1, right: 2 };
+  var POINTER_SOURCE_ID = 'navigator-mouse';
+  var KEY_SOURCE_ID = 'navigator-keyboard';
+  var WHEEL_SOURCE_ID = 'navigator-wheel';
+
+  // CDP MouseButton -> WebDriver button number.
+  var MOUSE_BUTTONS = { left: 0, middle: 1, right: 2, back: 3, forward: 4 };
+
+  // CDP/DOM `key` names -> WebDriver normalized key code points.
+  var WEBDRIVER_KEYS = {
+    Unidentified: '', Cancel: '', Help: '', Backspace: '',
+    Tab: '', Clear: '', Enter: '', Shift: '',
+    Control: '', Alt: '', Pause: '', Escape: '',
+    PageUp: '', PageDown: '', End: '', Home: '',
+    ArrowLeft: '', ArrowUp: '', ArrowRight: '', ArrowDown: '',
+    Insert: '', Delete: '',
+    F1: '', F2: '', F3: '', F4: '', F5: '', F6: '',
+    F7: '', F8: '', F9: '', F10: '', F11: '', F12: '',
+    Meta: '', ZenkakuHankaku: ''
+  };
+  // Right-hand modifiers have their own code points (selected by `code`).
+  var WEBDRIVER_CODES = {
+    ShiftRight: '', ControlRight: '', AltRight: '', MetaRight: ''
+  };
+
+  function toInt(n) {
+    var v = Math.round(Number(n));
+    return isFinite(v) ? v : 0;
+  }
+
+  /** Split a string into code points (surrogate pairs stay together). */
+  function codePoints(str) {
+    return Array.from(String(str || ''));
+  }
+
+  /** The single WebDriver key value for a CDP key event, or null. */
+  function keyValue(params, useText) {
+    if (params.code && WEBDRIVER_CODES[params.code]) return WEBDRIVER_CODES[params.code];
+    if (params.key && WEBDRIVER_KEYS[params.key]) return WEBDRIVER_KEYS[params.key];
+    if (useText && params.text && codePoints(params.text).length === 1) return params.text;
+    if (params.key && codePoints(params.key).length === 1) return params.key;
+    if (params.unmodifiedText && codePoints(params.unmodifiedText).length === 1) return params.unmodifiedText;
+    return null;
+  }
 
   function mouseToActions(params) {
+    var x = toInt(params.x);
+    var y = toInt(params.y);
+    if (params.type === 'mouseWheel') {
+      return [{
+        type: 'wheel',
+        id: WHEEL_SOURCE_ID,
+        actions: [{
+          type: 'scroll', x: x, y: y,
+          deltaX: toInt(params.deltaX), deltaY: toInt(params.deltaY),
+          duration: 0, origin: 'viewport'
+        }]
+      }];
+    }
     var btn = MOUSE_BUTTONS[params.button] != null ? MOUSE_BUTTONS[params.button] : 0;
     var actions = [];
-    var move = { type: 'pointerMove', duration: 0, x: params.x, y: params.y, origin: { type: 'viewport' } };
+    var move = { type: 'pointerMove', x: x, y: y, duration: 0, origin: 'viewport' };
     if (params.type === 'mouseMoved') {
       actions.push(move);
     } else if (params.type === 'mousePressed') {
-      actions.push(move, { type: 'pointerDown', button: btn, clickCount: params.clickCount || 1 });
+      actions.push(move, { type: 'pointerDown', button: btn });
     } else if (params.type === 'mouseReleased') {
-      actions.push(move, { type: 'pointerUp', button: btn, clickCount: params.clickCount || 1 });
+      actions.push(move, { type: 'pointerUp', button: btn });
     } else {
       return null;
     }
-    return [{ type: 'pointer', id: 1, parameters: { pointerType: 'mouse' }, actions: actions }];
+    return [{ type: 'pointer', id: POINTER_SOURCE_ID, parameters: { pointerType: 'mouse' }, actions: actions }];
   }
 
   function keyToActions(params) {
     var type = params.type;
-    if (type !== 'keyDown' && type !== 'keyUp' && type !== 'rawKeyDown' && type !== 'char') return null;
-    var w3cType = type === 'keyUp' ? 'keyUp' : 'keyDown';
-    var value = params.text || params.key || '';
-    var a = { type: w3cType, value: value };
-    if (params.code) a.code = params.code;
-    return [{ type: 'key', id: 1, actions: [a] }];
+    var actions = [];
+    if (type === 'keyDown' || type === 'rawKeyDown') {
+      var down = keyValue(params, type === 'keyDown');
+      if (down != null) {
+        actions.push({ type: 'keyDown', value: down });
+      } else if (type === 'keyDown' && params.text) {
+        // Multi-code-point text with no single key (IME/compose output):
+        // type it as a sequence; the matching keyUp then has nothing to lift.
+        codePoints(params.text).forEach(function(ch) {
+          actions.push({ type: 'keyDown', value: ch }, { type: 'keyUp', value: ch });
+        });
+      }
+    } else if (type === 'keyUp') {
+      // keyUp carries no text; lift by key name / code.
+      var up = keyValue(params, false);
+      if (up != null) actions.push({ type: 'keyUp', value: up });
+    } else if (type === 'char') {
+      // CDP `char` = text input with no key press of its own.
+      codePoints(params.text).forEach(function(ch) {
+        actions.push({ type: 'keyDown', value: ch }, { type: 'keyUp', value: ch });
+      });
+    } else {
+      return null;
+    }
+    // Nothing mappable (e.g. an unknown named key): an explicit no-op pause
+    // keeps the command valid instead of sending an empty/invalid value.
+    if (!actions.length) actions.push({ type: 'pause', duration: 0 });
+    return [{ type: 'key', id: KEY_SOURCE_ID, actions: actions }];
   }
+
+  /**
+   * Input.insertText body, run with script.callFunction and the text passed
+   * as an ARGUMENT — never spliced into source, so quotes, backslashes, \r,
+   * U+2028/2029 and any other character arrive verbatim. Inserts at the
+   * caret through execCommand('insertText') (fires input events, respects
+   * the selection); falls back to setRangeText for inputs/textareas. A
+   * non-editable focus is left untouched (it used to overwrite the focused
+   * element's textContent — e.g. the whole <body>).
+   */
+  var INSERT_TEXT_FUNCTION = [
+    'function (text) {',
+    '  var t = document.activeElement;',
+    '  while (t && t.shadowRoot && t.shadowRoot.activeElement) t = t.shadowRoot.activeElement;',
+    '  if (!t) return "no-active-element";',
+    '  var isField = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement;',
+    '  if (!isField && !t.isContentEditable) return "not-editable";',
+    '  try { if (document.execCommand("insertText", false, text)) return "inserted"; } catch (e) {}',
+    '  if (isField) {',
+    '    try {',
+    '      var s = t.selectionStart, e2 = t.selectionEnd;',
+    '      if (typeof s === "number" && typeof e2 === "number") t.setRangeText(text, s, e2, "end");',
+    '      else t.value += text;',
+    '    } catch (err) { t.value += text; }',
+    '  } else {',
+    '    var sel = window.getSelection();',
+    '    if (sel && sel.rangeCount) { var r = sel.getRangeAt(0); r.deleteContents(); r.insertNode(document.createTextNode(text)); r.collapse(false); }',
+    '    else t.appendChild(document.createTextNode(text));',
+    '  }',
+    '  t.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));',
+    '  return "inserted";',
+    '}'
+  ].join('\n');
 
   // ---------- command table ----------
 
@@ -159,40 +279,40 @@ var Mapper = (function() {
 
     'Input.dispatchMouseEvent': {
       bidi: 'input.performActions',
-      params: function(p) {
+      params: function(p, contextId) {
         var acts = mouseToActions(p);
         if (!acts) throw new Error('Unsupported mouse event type: ' + p.type);
-        return { actions: acts };
+        // `context` is required: input state is per top-level context.
+        return { context: contextId, actions: acts };
       },
       result: function() { return {}; }
     },
 
     'Input.dispatchKeyEvent': {
       bidi: 'input.performActions',
-      params: function(p) {
+      params: function(p, contextId) {
         var acts = keyToActions(p);
         if (!acts) throw new Error('Unsupported key event type: ' + p.type);
-        return { actions: acts };
+        // `context` is required: input state is per top-level context.
+        return { context: contextId, actions: acts };
       },
       result: function() { return {}; }
     },
 
     'Input.insertText': {
-      bidi: 'script.evaluate',
+      bidi: 'script.callFunction',
       params: function(p, contextId) {
-        var text = String(p.text || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
         return {
-          expression: "(() => { const t = document.activeElement; if (!t) return 'no-active-element'; " +
-            "const proto = t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement ? 'value' : 'textContent'; " +
-            "if (proto === 'value') { t.value += '" + text + "'; } else { t.textContent += '" + text + "'; } " +
-            "return 'inserted'; })()",
+          functionDeclaration: INSERT_TEXT_FUNCTION,
+          arguments: [{ type: 'string', value: String(p.text == null ? '' : p.text) }],
           target: { context: contextId },
-          returnByValue: true
+          awaitPromise: false,
+          resultOwnership: 'none',
+          userActivation: true
         };
       },
-      result: function() {
-        return { result: { type: 'string', value: 'inserted' } };
-      }
+      // CDP Input.insertText returns an empty object.
+      result: function() { return {}; }
     },
 
     'DOM.getDocument': {
@@ -457,6 +577,12 @@ var Mapper = (function() {
       if (!send && sessionId == null) return;
       ResponseBuilder.sendEvent(cdpEvent.method, cdpEvent.params, sessionId, ConnectionManager);
     });
+    // After the events went out (they need the session id): the context is
+    // gone, so its sessions and tab mapping go too, and the relay is told
+    // via tab_detached (it ignores extension-sent Target.detachedFromTarget).
+    if (ev.method === 'browsingContext.contextDestroyed' && ev.params) {
+      CDPSessionManager.handleContextDestroyed(ev.params.context);
+    }
   }
 
   function unsupportedMethod(method) {
@@ -469,6 +595,8 @@ var Mapper = (function() {
     COMMAND_ROUTES: COMMAND_ROUTES,
     EVENT_ROUTES: EVENT_ROUTES,
     DOM_WALK_SCRIPT: DOM_WALK_SCRIPT,
+    INSERT_TEXT_FUNCTION: INSERT_TEXT_FUNCTION,
+    WEBDRIVER_KEYS: WEBDRIVER_KEYS,
     unsupportedMethod: unsupportedMethod,
     isMapped: isMapped,
     translateCommand: translateCommand,

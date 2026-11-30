@@ -66,8 +66,8 @@ how to maintain plans; this file explains how to run this queue.
     },
     {
       "id": "plan-77",
-      "plan": "77_keys-list-alignment.md",
-      "status": "new",
+      "plan": "archive/77_keys-list-alignment.md",
+      "status": "done",
       "reason": ""
     },
     {
@@ -80,6 +80,138 @@ how to maintain plans; this file explains how to run this queue.
       "id": "plan-81",
       "plan": "archive/81_web-search-query-alias.md",
       "status": "done",
+      "reason": ""
+    },
+    {
+      "id": "plan-82",
+      "plan": "82_read-open-user-tab-in-place.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-83",
+      "plan": "83_script-sandbox-and-extraction-fixes.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-84",
+      "plan": "84_relay-devtools-browser-fixes.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-85",
+      "plan": "85_server-auth-fixes.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-86",
+      "plan": "86_chrome-extension-fixes.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-87",
+      "plan": "87_firefox-extension-fixes.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-88",
+      "plan": "archive/88_stuck-user-tab-timeouts.md",
+      "status": "done",
+      "reason": ""
+    },
+    {
+      "id": "plan-89",
+      "plan": "89_firefox-relay-puppeteer-page-setup.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp0",
+      "plan": "90_architecture-teardown.md",
+      "status": "done",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp1",
+      "plan": "90_architecture-teardown.md",
+      "status": "done",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp2",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp3",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp4",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp5",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp6",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp7",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp8",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp9",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-90-wp10",
+      "plan": "90_architecture-teardown.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-91",
+      "plan": "91_quiet-shared-browser-mode.md",
+      "status": "new",
+      "reason": ""
+    },
+    {
+      "id": "plan-92",
+      "plan": "archive/92_console-usability-pass.md",
+      "status": "done",
+      "reason": ""
+    },
+    {
+      "id": "plan-93",
+      "plan": "93_console-ux-redesign.md",
+      "status": "in progress",
       "reason": ""
     }
   ]

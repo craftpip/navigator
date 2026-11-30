@@ -245,6 +245,27 @@ describe("browser driver extraction", () => {
     }
   });
 
+  it("google keeps one row per result when the row selectors nest (plan 83 §3)", async () => {
+    const rows = [1, 2, 3, 4, 5, 6].map((n) => `
+      <div>
+        <div class="MjjYud">
+          <div class="g">
+            <a href="https://example.com/r${n}"><h3>Result ${n}</h3></a>
+            <div class="VwiC3b">Snippet ${n}.</div>
+          </div>
+        </div>
+      </div>`).join("");
+    const dom = domFromHtml(`<div id="search"><div id="rso">${rows}</div></div>`);
+    try {
+      const driver = getEngineDriver("google", {});
+      const { results } = await driver.extract(makeFakePage(dom));
+      expect(results.map((r) => r.url)).toEqual([1, 2, 3, 4, 5, 6].map((n) => `https://example.com/r${n}`));
+      expect(results.map((r) => r.snippet)).toEqual([1, 2, 3, 4, 5, 6].map((n) => `Snippet ${n}.`));
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it("yahoo filters out non-result li blocks (related searches)", async () => {
     const dom = domFromHtml(`
       <div id="web">
@@ -586,5 +607,135 @@ describe("normalizeQueryText", () => {
   it("returns empty for empty input", () => {
     expect(normalizeQueryText("")).toBe("");
     expect(normalizeQueryText("   ")).toBe("");
+  });
+});
+
+describe("result relevance guard (decoy pages)", () => {
+  it("keeps query terms and drops operators, stopwords and short words", async () => {
+    const { relevanceTerms } = await import("../src/engines/browser-driver.js");
+    expect(relevanceTerms('how to use python asyncio site:docs.python.org -django "event loop"')).toEqual(["use", "python", "asyncio", "event", "loop"]);
+    expect(relevanceTerms("ai")).toEqual([]);
+    expect(relevanceTerms("東京 天気")).toEqual(["東京", "天気"]);
+  });
+
+  it("throws when no result mentions the query (Bing decoy page)", async () => {
+    const dom = domFromHtml(`
+      <ol id="b_results">
+        <li class="b_algo"><h2><a href="https://chiebukuro.example/q/1">poki・playhop・lagged</a></h2><div class="b_caption"><p>無料子供向けゲーム</p></div></li>
+        <li class="b_algo"><h2><a href="https://pokki.example/removal">Pokki Adware – What Is It + Removal Guide</a></h2><div class="b_caption"><p>Removal steps.</p></div></li>
+      </ol>`);
+    try {
+      const driver = getEngineDriver("bing", {});
+      const page = makeFakePage(dom, "https://www.bing.com/search?q=python+asyncio+tutorial");
+      await expect(driver.extract(page, { query: "python asyncio tutorial", limit: 5 })).rejects.toThrow(/unrelated to the query/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("throws when only an odd result matches (decoy with an accidental hit)", async () => {
+    const { resultsMatchQuery } = await import("../src/engines/browser-driver.js");
+    const decoy = [
+      { title: "PictoBlox: Learn coding and program robots online", snippet: "AI, robotics, Python, game development" },
+      { title: "Quarky Intellio — Cloud Viewer", snippet: "Board uplinks directly to relay." },
+      { title: "PictoBlox (For AWS)", snippet: "Learn coding with PictoBlox." },
+    ];
+    expect(resultsMatchQuery(decoy, "python asyncio tutorial")).toBe(false);
+    expect(resultsMatchQuery(decoy.slice(0, 1), "python asyncio tutorial")).toBe(true);
+  });
+
+  it("accepts a page where at least one result matches", async () => {
+    const dom = domFromHtml(`
+      <ol id="b_results">
+        <li class="b_algo"><h2><a href="https://docs.python.org/3/library/asyncio.html">asyncio — Asynchronous I/O</a></h2><div class="b_caption"><p>Python docs.</p></div></li>
+      </ol>`);
+    try {
+      const driver = getEngineDriver("bing", {});
+      const page = makeFakePage(dom, "https://www.bing.com/search?q=python+asyncio+tutorial");
+      const { results } = await driver.extract(page, { query: "python asyncio tutorial", limit: 5 });
+      expect(results).toHaveLength(1);
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+describe("brave /go/v1 result links", () => {
+  const braveHtml = `
+    <div id="results">
+      <div class="snippet" data-type="web">
+        <div class="result-content"><a href="/go/v1#tokenA">Real Python</a><a href="https://realpython.com/search">Search</a></div>
+        <div class="title search-snippet-title">Python's asyncio: A Hands-On Walkthrough</div>
+        <div class="snippet-description">asyncio library walkthrough.</div>
+      </div>
+      <div class="snippet" data-type="web">
+        <div class="result-content"><a href="/go/v1#tokenB">Python docs</a></div>
+        <div class="title search-snippet-title">A conceptual overview of asyncio</div>
+        <div class="snippet-description">How asyncio works.</div>
+      </div>
+    </div>`;
+
+  function braveDom() {
+    return new JSDOM(`<!doctype html><html><body>${braveHtml}</body></html>`, { url: "https://search.brave.com/search?q=python+asyncio", runScripts: "outside-only" });
+  }
+
+  it("reads the destination from Brave's check-this-link page", async () => {
+    const { destinationFromInterstitial } = await import("../src/engines/brave.js");
+    expect(destinationFromInterstitial('<p>sending you to <a class="destination svelte-12edz7s" href="https://docs.python.org/3/howto/a?x=1&amp;y=2">x</a>')).toBe("https://docs.python.org/3/howto/a?x=1&y=2");
+    expect(destinationFromInterstitial("<html></html>")).toBe("");
+  });
+
+  it("resolves the title link (not a sitelink) and drops links that do not resolve", async () => {
+    const calls = [];
+    vi.stubGlobal("fetch", vi.fn(async (url) => {
+      calls.push(String(url));
+      if (String(url).endsWith("/go/v1/tokenA")) {
+        return new Response('<a class="destination" href="https://realpython.com/async-io-python/">x</a>', { status: 200 });
+      }
+      return new Response("<html>no destination</html>", { status: 200 });
+    }));
+    const dom = braveDom();
+    try {
+      const driver = getEngineDriver("brave", {});
+      const page = makeFakePage(dom, "https://search.brave.com/search?q=python+asyncio");
+      const { results } = await driver.extract(page, { query: "python asyncio", limit: 5 });
+      expect(calls).toEqual(["https://search.brave.com/go/v1/tokenA", "https://search.brave.com/go/v1/tokenB"]);
+      expect(results.map((r) => r.url)).toEqual(["https://realpython.com/async-io-python/"]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("only looks up as many links as the limit needs (plus slack)", async () => {
+    const fetchMock = vi.fn(async () => new Response("", { status: 302, headers: { location: "https://example.com/x" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const dom = braveDom();
+    try {
+      const driver = getEngineDriver("brave", {});
+      const page = makeFakePage(dom, "https://search.brave.com/search?q=python+asyncio");
+      await driver.extract(page, { limit: 0.5 });
+      expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(3);
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+describe("bing ads", () => {
+  it("drops ad rows and links that stay on bing.com", async () => {
+    const dom = domFromHtml(`
+      <ol id="b_results">
+        <li class="b_ad"><ul><li><h2><a href="https://www.bing.com/aclk?ld=xyz">Hotels in Schwarzwald</a></h2></li></ul></li>
+        <li class="b_algo"><h2><a href="https://www.bing.com/aclk?ld=abc">Colorado hiking deals</a></h2><div class="b_caption"><p>Book now.</p></div></li>
+        <li class="b_algo"><h2><a href="https://www.uncovercolorado.com/hikes">15 Best Hiking Trails in Colorado</a></h2><div class="b_caption"><p>Trails.</p></div></li>
+      </ol>`);
+    try {
+      const driver = getEngineDriver("bing", {});
+      const page = makeFakePage(dom, "https://www.bing.com/search?q=hiking");
+      const { results } = await driver.extract(page, { query: "best hiking trails in colorado" });
+      expect(results.map((r) => r.url)).toEqual(["https://www.uncovercolorado.com/hikes"]);
+    } finally {
+      dom.window.close();
+    }
   });
 });

@@ -196,7 +196,10 @@ function resolveBaseUrl(flag) {
   if (process.env.NAVIGATOR_URL) return String(process.env.NAVIGATOR_URL).trim();
   const host = ENV_VARS.MCP_API_HOST;
   if (host) {
-    const base = String(host).trim().replace(/\/+$/, "");
+    // The server accepts a scheme-less MCP_API_HOST (buildApiBaseUrl adds
+    // http://), so the CLI must too — fetch() rejects "10.0.0.5:3000".
+    let base = String(host).trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(base)) base = `http://${base}`;
     if (/:\d+$/.test(base)) return base;
     const port = ENV_VARS.MCP_API_PORT;
     return port ? `${base}:${String(port).trim()}` : base;

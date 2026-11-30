@@ -155,11 +155,28 @@ export function resetLoginRateLimits() {
 }
 
 /** Only same-origin absolute paths are allowed as post-login redirects. */
+// Browsers strip tab/CR/LF from URLs and treat "\" like "/", so "/\t/evil.com"
+// becomes "//evil.com" (protocol-relative). Reject any control character or
+// whitespace outright, then let the URL parser decide the origin: only a path
+// that resolves to the same dummy origin is a same-origin redirect.
+const NEXT_PATH_ORIGIN = "http://navigator.invalid";
+// eslint-disable-next-line no-control-regex
+const NEXT_PATH_FORBIDDEN_RE = /[\u0000-\u001f\u007f\s\\]/;
+
 export function safeNextPath(value) {
   const next = String(value || "");
-  if (!next.startsWith("/") || next.startsWith("//") || next.startsWith("/\\")) return "/console";
-  if (next.startsWith("/console/login") || next.startsWith("/console/logout")) return "/console";
-  return next;
+  if (!next.startsWith("/") || next.startsWith("//")) return "/console";
+  if (NEXT_PATH_FORBIDDEN_RE.test(next)) return "/console";
+  let parsed;
+  try {
+    parsed = new URL(next, NEXT_PATH_ORIGIN);
+  } catch {
+    return "/console";
+  }
+  if (parsed.origin !== NEXT_PATH_ORIGIN) return "/console";
+  const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (normalized.startsWith("/console/login") || normalized.startsWith("/console/logout")) return "/console";
+  return normalized;
 }
 
 function escapeHtml(value) {
@@ -191,50 +208,52 @@ export function renderLoginPage({ next = "/console", error = "" } = {}) {
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #f3f4f6; --panel: #fff; --panel2: #f8f9fa; --line: #d6d9de; --line2: #e7e9ec;
-    --text: #202124; --muted: #68707c; --blue: #2563eb; --blue-bg: #dbeafe;
-    --red: #b91c1c; --red-bg: #fee2e2;
+    --bg: #f6f6f3; --panel: #fff; --panel2: #f4f4f1; --line: #dcdcd5; --line2: #eaeae4;
+    --text: #15201a; --muted: #5f6b62; --brand: #0d442b; --brand-hover: #0a3622; --brand-soft: #e2ede5;
+    --red: #b42318; --red-bg: #fdeae8;
     --sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   }
   html[data-theme="dark"] {
-    --bg: #101217; --panel: #191c24; --panel2: #1f232c; --line: #303541; --line2: #262b35;
-    --text: #e6e9ef; --muted: #9aa3b2; --blue: #7aa2ff; --blue-bg: #22304a;
-    --red: #f07178; --red-bg: #3a1c20;
+    --bg: #111312; --panel: #181b19; --panel2: #1e2220; --line: #313633; --line2: #272b29;
+    --text: #e6ece5; --muted: #9aa89e; --brand: #2e7d55; --brand-hover: #38915f; --brand-soft: #1a3426;
+    --red: #f07a72; --red-bg: #3a1d1b;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); }
   button, input { font: inherit; }
   body { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
-  .login { width: 100%; max-width: 360px; }
-  .logo { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 18px;
-    color: var(--text); font: 700 14px var(--sans); letter-spacing: 0.6px; white-space: nowrap; }
-  .logo img { width: 64px; height: 64px; display: block; }
-  .logo span { color: var(--muted); }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px; }
-  h2 { margin: 0 0 4px; font: 700 12px var(--sans); letter-spacing: 0.4px; text-transform: uppercase; color: var(--text); }
-  .sub { margin: 0 0 16px; font: 400 12px/1.5 var(--sans); color: var(--muted); }
-  label { display: block; margin-bottom: 6px; font: 500 10px var(--sans); letter-spacing: 0.5px; text-transform: uppercase; color: var(--muted); }
-  input[type="password"] { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
+  .login { width: 100%; max-width: 340px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px 22px 20px;
+    box-shadow: 0 1px 2px rgba(16, 24, 20, 0.04), 0 8px 24px rgba(16, 24, 20, 0.06); }
+  .logo { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; padding-bottom: 16px; border-bottom: 1px solid var(--line2); }
+  .logo img { width: 40px; height: 40px; display: block; }
+  .logo b { display: block; font: 700 14px var(--sans); letter-spacing: 0.6px; color: var(--text); }
+  .logo small { display: block; margin-top: 1px; font: 500 11px var(--sans); color: var(--muted); }
+  h1 { margin: 0 0 4px; font: 600 16px var(--sans); color: var(--text); }
+  .sub { margin: 0 0 16px; font: 400 12.5px/1.5 var(--sans); color: var(--muted); }
+  label { display: block; margin-bottom: 6px; font: 500 12px var(--sans); color: var(--text); }
+  input[type="password"] { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--panel); color: var(--text); font-size: 13px; }
-  input[type="password"]:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-bg); }
-  .button { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 34px; margin-top: 14px;
-    padding: 0 10px; border: 1px solid #2563eb; border-radius: 6px; background: #2563eb; color: #fff;
-    font: 700 12px var(--sans); letter-spacing: 0.2px; cursor: pointer; }
-  .button:hover { background: #1d4ed8; border-color: #1d4ed8; }
-  .button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--blue-bg); }
-  .error { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; padding: 8px 10px; border-radius: 6px;
-    background: var(--red-bg); color: var(--red); font: 600 12px var(--sans); }
-  .foot { margin: 12px 0 0; text-align: center; font: 400 11px var(--sans); color: var(--muted); }
+  input[type="password"]:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+  .button { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 36px; margin-top: 14px;
+    padding: 0 10px; border: 1px solid var(--brand); border-radius: 6px; background: var(--brand); color: #fff;
+    font: 600 13px var(--sans); cursor: pointer; }
+  .button:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
+  .button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--brand-soft); }
+  .error { margin: 0 0 14px; padding: 8px 10px; border-radius: 6px; background: var(--red-bg); color: var(--red);
+    font: 500 12px/1.4 var(--sans); }
+  .foot { margin: 14px 0 0; text-align: center; font: 400 11px var(--sans); color: var(--muted); }
+  .foot code { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 </style>
 </head>
 <body>
 <main class="login">
-  <div class="logo">
-    <img src="${CONSOLE_LOGIN_LOGO_PATH}" alt="Navigator alligator logo" width="64" height="64">
-    NAVIGATOR <span>CONSOLE</span>
-  </div>
   <form class="panel" method="post" action="/console/login">
-    <h2>Sign in</h2>
+    <div class="logo">
+      <img src="${CONSOLE_LOGIN_LOGO_PATH}" alt="Navigator alligator logo" width="40" height="40">
+      <div><b>NAVIGATOR</b><small>Console</small></div>
+    </div>
+    <h1>Sign in</h1>
     <p class="sub">Enter the console password to continue.</p>
     ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
     <label for="password">Password</label>
@@ -242,7 +261,7 @@ export function renderLoginPage({ next = "/console", error = "" } = {}) {
     <input type="hidden" name="next" value="${escapeHtml(next)}">
     <button class="button" type="submit">Sign in</button>
   </form>
-  <p class="foot">Set with CONSOLE_PASSWORD in the server's .env</p>
+  <p class="foot">Set with <code>CONSOLE_PASSWORD</code> in the server's .env</p>
 </main>
 </body>
 </html>`;

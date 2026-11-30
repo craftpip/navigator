@@ -103,12 +103,13 @@ function routeCDPCommand(message) {
         resolve({ result: result });
       })
       .catch(function(error) {
-        Logger.error('[CDP] ERROR id=' + id + ' method=' + method + ' msg=' + (error.message || error));
-        resolve({ error: { code: error.code || -32000, message: error.message || String(error) } });
+        var cdpError = CDPError.normalize(error);
+        Logger.error('[CDP] ERROR id=' + id + ' method=' + method + ' code=' + cdpError.code + ' msg=' + cdpError.message);
+        resolve({ error: cdpError });
       });
   }).then(function(response) {
     if (response.error) {
-      ResponseBuilder.send(id, null, sessionId, response.error.message, wsManager);
+      ResponseBuilder.send(id, null, sessionId, response.error, wsManager);
     } else {
       ResponseBuilder.send(id, response.result, sessionId, null, wsManager);
     }

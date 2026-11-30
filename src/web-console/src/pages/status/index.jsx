@@ -7,6 +7,14 @@ import { Runtime } from "./Runtime.jsx";
 import { LiveFeed, buildFeed } from "./LiveFeed.jsx";
 import { Logs } from "./Logs.jsx";
 
+const PART_LABELS = {
+  health: "Health",
+  stats: "Statistics",
+  config: "Configuration",
+  logs: "Error log",
+  activity: "Live activity",
+};
+
 function StatusView({ snapshot, ready, history, toggleVnc, vncBusy, feed, trend, trendRange, trendError, setTrendRange, engine, setEngine, reload }) {
   const { health = {}, stats = {}, config = {}, logs = [], ok } = snapshot;
   const instances = stats.instances || [];
@@ -28,10 +36,8 @@ function StatusView({ snapshot, ready, history, toggleVnc, vncBusy, feed, trend,
       setFeedMaxHeight((prev) => (prev === null ? prev : null));
       return;
     }
-    const grid = enginesPanel.querySelector(".engine-grid");
-    const enginesHeight = grid
-      ? grid.getBoundingClientRect().height
-      : enginesPanel.getBoundingClientRect().height;
+    // Match the whole Search engines card so the two cards end level (plan 93).
+    const enginesHeight = enginesPanel.getBoundingClientRect().height;
     setFeedMaxHeight((prev) => (Math.abs((prev || 0) - enginesHeight) > 1 ? enginesHeight : prev));
   }, []);
   const syncDriverHeight = useCallback(() => {
@@ -140,6 +146,19 @@ function StatusView({ snapshot, ready, history, toggleVnc, vncBusy, feed, trend,
         />
         <Drivers health={health} instances={instances} reload={reload} height={driverHeight} />
       </section>
+      <Runtime health={health} stats={stats} history={history} />
+      {Object.keys(snapshot.errors || {}).length > 0 && (
+        <section className="attention show partial-load" role="status">
+          <strong>Some panels could not refresh</strong>
+          <div className="attention-items">
+            {Object.entries(snapshot.errors).map(([part, message]) => (
+              <div className="attention-item" key={part}>
+                {PART_LABELS[part] || part}: {message} — showing the last data received.
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {state.level !== "ok" && (
         <section
           className={`attention show ${state.level === "critical" ? "critical" : ""}`}
@@ -192,7 +211,6 @@ function StatusView({ snapshot, ready, history, toggleVnc, vncBusy, feed, trend,
           <Engines config={config} health={health} stats={stats} reload={reload} />
           <LiveFeed feed={feed} enabledEngines={engines.map((engine) => engine.id)} feedMaxHeight={feedMaxHeight} />
         </div>
-        <Runtime health={health} stats={stats} history={history} />
         <Logs logs={logs} />
       </section>
     </>

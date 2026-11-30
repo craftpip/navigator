@@ -30,7 +30,7 @@ docker compose exec navigator npx vitest run
 | Extraction | `DOMAIN_HINTS_PATH`, `WEB_FETCH_MAX_CHARS`, `POST_PROCESSOR_MODELS`, stabilization and non-content selector settings |
 | Capacity | `MAX_CONCURRENT_PAGE_OPS`, `OPEN_PAGE_MAX_PARALLEL`, `HUMAN_TYPING_DELAY` |
 | Screenshots | `ENABLE_SCREENSHOT_PATH`, `ENABLE_SCREENSHOT_DOWNLOAD_LINK` |
-| Operations | `ENABLE_WEB_CONSOLE`, `ENABLE_VNC`, `ENABLE_DEVTOOLS_MCP`, `ENABLE_HTTP_HEALTH`, ports (`MCP_API_PORT`, `VNC_PORT`, `NOVNC_PORT`), `DEBUG`, `LOG_TOOL_ERRORS`, `ENABLE_HANG_RESTART`, `HANG_RESTART_TIMEOUT_MS` |
+| Operations | `ENABLE_WEB_CONSOLE`, `ENABLE_VNC`, `VNC_PASSWORD`, `ENABLE_DEVTOOLS_MCP`, `ENABLE_HTTP_HEALTH`, ports (`MCP_API_PORT`, `VNC_PORT`, `NOVNC_PORT`), `DEBUG`, `LOG_TOOL_ERRORS`, `ENABLE_HANG_RESTART`, `HANG_RESTART_TIMEOUT_MS` |
 
 `HEADLESS=false` is forced back to headless unless `ENABLE_VNC=1`, because a graphical display is required for headful operation. Page tools (`web_fetch`, screenshots, devtools) route to browsers from the `BROWSERS` array via `resolveBrowserParam()`. Search engines always run on the built-in Chromium, independent of the configured page browsers.
 
@@ -95,6 +95,31 @@ It provides:
 - Domain hint editor: list, validate, test a candidate page extraction, create, update, and delete rules.
 - Remote Desktop controls: enable the VNC/noVNC stack, then open or close it from one grouped control.
 
+## Access and Network Exposure
+
+Navigator usually runs on a LAN with the operator's real browsers paired to it, so the rules below assume that anyone on the network — and any web page the operator has open — can reach port 1994 (security review, plan 90 WP0).
+
+**Who may do what.** One verdict, `ConsoleAccessPolicy.authorizeAdmin`, covers console administration and every route that reads operator data or runs tools over plain HTTP:
+
+| Mode | Admin routes |
+|---|---|
+| `CONSOLE_PASSWORD` set | a signed-in console (cookie or `X-Console-Password`) |
+| no password, `MCP_ALLOW_UNAUTHENTICATED=1` (open mode) | open, as documented |
+| no password, `MCP_ALLOW_UNAUTHENTICATED=0` | a full-access API key only; otherwise 403 asking for `CONSOLE_PASSWORD` |
+
+Admin routes are the state-changing console/ops endpoints, plus `/stats*` (every tab's URL, other keys' call history), `/console/logs`, `/console/api/tabs`, `/console/api/hints` and the tool-shaped test endpoints `/extract`, `/search`, `/screenshot` — which also honour `DISABLE_TOOLS`. A key counts as full-access only when it grants every tool navigator has (devtools included even while `ENABLE_DEVTOOLS_MCP=0`) and every shareable browser.
+
+**`/health` and `/stats` are shaped per caller** (`projectStatus`): gateway keys inside relay URLs are shown only to trusted callers, and a pending **pairing PIN only to callers who pass the admin verdict** — reading a PIN lets you pair *as* that browser, take over the user's relay connection and receive the agent's commands. Anonymous callers still see `pinExpiresAt`, so the console can say a pairing is waiting; the PIN is always printed to the server log.
+
+**Requests from browsers.** Before any route runs, `HttpRequestGuard` refuses:
+
+- a request addressed to a dotted host name navigator does not serve (DNS rebinding) — `421`. IP literals, `localhost`, single-label names such as the Docker service `navigator`, and `host.docker.internal` always pass; add any real domain to `MCP_ALLOWED_HOSTS` (comma-separated, `*` disables the check). `MCP_API_HOST`'s name is allowed automatically.
+- a state-changing request (non-GET, or `/debug/*`, `/engines/reset*`, `/extract?targetId=`) coming from another web origin (`Origin` / `Sec-Fetch-Site`) — `403`. Non-browser MCP clients send neither header and are unaffected; origins in `MCP_CORS_ORIGINS` stay allowed.
+
+**`/relay` admission.** Only a browser-extension origin (`chrome-extension://`, `moz-extension://`) or no Origin may open `/relay`; at most 8 unauthenticated sockets per address; before authentication a frame may be at most 64 KiB. A command sent to one paired browser can be answered only by that browser's socket.
+
+**URLs tools may open** (`src/url-policy.js`, one policy for tool URLs, devtools navigation, flows, sandbox scripts and raw CDP params): no `file://` (unless `ALLOW_FILE_URLS=1`), no navigator's own address — its port on loopback, the `navigator` service name or `MCP_API_HOST` (unless `ALLOW_SELF_URLS=1`), and a domain-hint flow `navigate` step must resolve to an `http(s)` page.
+
 ## Error Logging
 
 `logToolError()` appends redacted JSON lines to `logs/tool-errors.log` when `LOG_TOOL_ERRORS=1`. The log rotates near 5 MB to `.1`. Keys resembling passwords, tokens, secrets, authorization, API keys, or cookies are masked; typed input is retained only as a character count.
@@ -106,3 +131,5 @@ It provides:
 `VncManager` runs or adopts the optional graphical stack: Xvfb, fluxbox, x11vnc, and websockify/noVNC. Enabling VNC sets `DISPLAY=:99`, starts the stack, relaunches the default browser headfully, and persists `ENABLE_VNC=1` plus `HEADLESS=false`. Disabling reverses that sequence and returns to headless mode.
 
 The manager records lifecycle steps, checks readiness, reuses existing scoped processes, and terminates owned/adopted processes on stop. Default desktop resolution is 1920x1080x24; noVNC is normally available on port 1996.
+
+**Access.** Without `VNC_PASSWORD`, x11vnc listens on loopback only: the browser viewer still works because noVNC's websockify runs in the same container and dials `127.0.0.1:<VNC_PORT>`, but a native VNC client pointed at port 1995 is refused. Set `VNC_PASSWORD` to expose raw VNC on every interface behind that password (passed to x11vnc through a 0600 file that it deletes after reading, never on the command line). Both `VncManager` and the container entrypoint follow this rule.

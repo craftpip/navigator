@@ -573,15 +573,38 @@ describe("BrowserManager", () => {
         expect(manager._newChromiumPage).not.toHaveBeenCalled();
       });
 
-      it("refuses post-resolve when the default chain lands on a disallowed add-on, and closes the page", async () => {
+      it("skips a disallowed add-on in the default chain without opening anything on it (plan 84 §8)", async () => {
         const { config, manager, addonPage } = makeScopedManager();
         const mod = await import("../src/browser.js");
-        await expect(
-          mod.resolveBrowserParam({}, config, manager, { allowedMcpBrowsers: new Set(["chromium"]) })
-        ).rejects.toThrow(/not permitted for this API key/);
-        // The page was opened before the allow-list was known, so it must be
-        // closed again — otherwise a denied key leaks a tab on every call.
-        expect(addonPage.close).toHaveBeenCalled();
+        const result = await mod.resolveBrowserParam({}, config, manager, { allowedMcpBrowsers: new Set(["chromium"]) });
+        // The chain is narrowed to the allow-list first: no page is ever
+        // opened (no tab flash) on the denied add-on, and the allowed
+        // fallback serves the call instead of an error.
+        expect(result).toMatchObject({ browser: "chromium", page: { id: "ch" } });
+        expect(manager._connectAddOnPage).not.toHaveBeenCalled();
+        expect(addonPage.close).not.toHaveBeenCalled();
+      });
+
+      it("tries an allowed add-on later in the chain after skipping a disallowed earlier one (plan 84 §8)", async () => {
+        const config = makeConfig({
+          browsers: [
+            { name: "chromium", role: ["default"], cdpUrl: undefined, addOn: false },
+            { name: "userbrowser", role: ["default"], cdpUrl: "http://u:9222", addOn: true },
+            { name: "cloak", role: ["default"], cdpUrl: "http://c:9222", addOn: true }
+          ]
+        });
+        const manager = new BrowserManager(config);
+        const cloakPage = { id: "cloak" };
+        manager._connectAddOnPage = vi.fn().mockImplementation(async (entry) => {
+          if (entry.name === "cloak") return cloakPage;
+          throw new Error(`must not open ${entry.name}`);
+        });
+        manager._newChromiumPage = vi.fn();
+        const mod = await import("../src/browser.js");
+        const result = await mod.resolveBrowserParam({}, config, manager, { allowedMcpBrowsers: new Set(["cloak"]) });
+        expect(result).toMatchObject({ browser: "cloak", page: cloakPage });
+        expect(manager._connectAddOnPage).toHaveBeenCalledTimes(1);
+        expect(manager._newChromiumPage).not.toHaveBeenCalled();
       });
 
       it("refuses when the chain falls back to a disallowed chromium", async () => {
@@ -720,5 +743,95 @@ describe("BrowserManager", () => {
         refreshSpy.mockRestore();
       }
     });
+  });
+});
+
+describe("plan 84: page slots, add-on connect de-dup, adoption classification", () => {
+  let BrowserManager;
+  let puppeteer;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    BrowserManager = (await import("../src/browser.js")).BrowserManager;
+    puppeteer = (await import("puppeteer-core")).default;
+  });
+
+  it("§11 withPageSlot keeps the slot until an aborted task actually settles", async () => {
+    const manager = new BrowserManager(makeConfig({ maxConcurrentPageOps: 1 }));
+    let finish;
+    const task = () => new Promise((resolve) => { finish = resolve; });
+    const ctrl = new AbortController();
+    const run = manager.withPageSlot(task, { signal: ctrl.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl.abort(new Error("caller gave up"));
+    await expect(run).rejects.toThrow(/caller gave up/);
+    // The task is still running: its slot is still taken.
+    expect(manager.pageSlotsInUse).toBe(1);
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(manager.pageSlotsInUse).toBe(0);
+  });
+
+  it("§11 withPageSlot releases on normal completion and on task failure", async () => {
+    const manager = new BrowserManager(makeConfig({ maxConcurrentPageOps: 2 }));
+    await expect(manager.withPageSlot(async () => 7)).resolves.toBe(7);
+    await expect(manager.withPageSlot(async () => { throw new Error("x"); })).rejects.toThrow("x");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(manager.pageSlotsInUse).toBe(0);
+  });
+
+  it("§9 concurrent first uses share one puppeteer.connect (no leaked Browser)", async () => {
+    const manager = new BrowserManager(makeConfig());
+    let resolveConnect;
+    const fakeBrowser = { connected: true, on: vi.fn() };
+    puppeteer.connect.mockImplementation(() => new Promise((resolve) => { resolveConnect = () => resolve(fakeBrowser); }));
+    const entry = { name: "cloak", type: "cdp", cdpUrl: "ws://cloak:9222/devtools/browser/x" };
+    const a = manager._ensureAddOnConnection(entry);
+    const b = manager._ensureAddOnConnection(entry);
+    await new Promise((r) => setTimeout(r, 0));
+    resolveConnect();
+    expect(await a).toBe(fakeBrowser);
+    expect(await b).toBe(fakeBrowser);
+    expect(puppeteer.connect).toHaveBeenCalledTimes(1);
+    // A later call reuses the live connection.
+    expect(await manager._ensureAddOnConnection(entry)).toBe(fakeBrowser);
+    expect(puppeteer.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("§9 a connect that finishes after the deadline is disconnected, not leaked", async () => {
+    const manager = new BrowserManager(makeConfig({ browserOpTimeoutMs: 1000 }));
+    const late = { connected: true, on: vi.fn(), disconnect: vi.fn() };
+    let resolveConnect;
+    puppeteer.connect.mockImplementation(() => new Promise((resolve) => { resolveConnect = () => resolve(late); }));
+    vi.useFakeTimers();
+    try {
+      const p = manager._ensureAddOnConnection({ name: "slow", type: "cdp", cdpUrl: "ws://slow:9222/x" });
+      const assertion = expect(p).rejects.toThrow(/Timed out connecting/);
+      await vi.advanceTimersByTimeAsync(1500);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+    resolveConnect();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(late.disconnect).toHaveBeenCalled();
+  });
+
+  it("§4 attachToExistingTarget reports notFound only when every browser said 'no such target'", async () => {
+    const manager = new BrowserManager(makeConfig());
+    const { relayServer } = await import("../src/relay-server.js");
+    const original = relayServer.attachExistingTabToClients;
+    try {
+      manager._effectiveAddOns = () => [{ name: "maclap2", type: "navigator-cdp", status: "connected" }];
+      manager._ensureAddOnConnection = vi.fn().mockResolvedValue({ connected: true });
+      relayServer.attachExistingTabToClients = vi.fn().mockResolvedValue({ found: false, attached: false, reason: "target not found" });
+      expect(await manager.attachToExistingTarget("nope")).toMatchObject({ notFound: true });
+      relayServer.attachExistingTabToClients = vi.fn().mockResolvedValue({ found: true, attached: false, reason: "attach timed out after 3000ms" });
+      expect(await manager.attachToExistingTarget("real")).toMatchObject({ notFound: false, failure: /timed out/ });
+      manager._ensureAddOnConnection = vi.fn().mockRejectedValue(new Error("down"));
+      expect(await manager.attachToExistingTarget("real")).toMatchObject({ notFound: false, failure: "backend connect failed" });
+    } finally {
+      relayServer.attachExistingTabToClients = original;
+    }
   });
 });

@@ -35,9 +35,12 @@ describe("NavigationOutcome", () => {
 });
 
 describe("detectBotChallenge", () => {
-  const pageWith = (title, bodyText, html = "") => ({
+  const pageWith = (title, bodyText, html = "", selectors = []) => ({
     evaluate: async (fn) => {
-      const doc = { title, body: { innerText: bodyText }, documentElement: { outerHTML: html }, querySelector: () => null };
+      const doc = {
+        title, body: { innerText: bodyText }, documentElement: { outerHTML: html },
+        querySelector: (sel) => (selectors.some((s) => sel.split(",").map((x) => x.trim()).includes(s)) ? {} : null)
+      };
       const saved = globalThis.document;
       globalThis.document = doc;
       try { return fn(); } finally { globalThis.document = saved; }
@@ -46,6 +49,17 @@ describe("detectBotChallenge", () => {
 
   it("does not flag a bare-domain title as a bot block", async () => {
     expect(await detectBotChallenge(pageWith("httpbin.org", "A simple HTTP Request & Response Service."))).toBeNull();
+  });
+
+  it("plan 90 P3: a long article that quotes block wording is not a block", async () => {
+    const article = "Just a moment, said the minister. ".repeat(10) + "Please disable any ad blocker to support us. " + "Lorem ipsum dolor sit amet. ".repeat(80);
+    expect(await detectBotChallenge(pageWith("Budget news", article, '<div data-dome="x">'))).toBeNull();
+  });
+
+  it("recognises challenge DOM and DataDome's short block page", async () => {
+    expect(await detectBotChallenge(pageWith("Example", "Verifying...", "", ["#challenge-form"]))).toBe("Cloudflare challenge");
+    expect(await detectBotChallenge(pageWith("example.com", "Please enable JS and disable any ad blocker"))).toBe("DataDome challenge");
+    expect(await detectBotChallenge(pageWith("example.com", "", "", ["iframe[src*='captcha-delivery.com']"]))).toBe("DataDome challenge");
   });
 
   it("still recognises a Cloudflare interstitial", async () => {

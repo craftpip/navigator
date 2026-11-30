@@ -26,6 +26,15 @@
  *  32. live description update over a connected channel
  *  33. pending-connecting carries the description
  *  34. empty description is sent explicitly (clear is a real edit)
+ *  60-71. plan 87 regressions — real background.js wiring (BiDi events, tab
+ *     pairing, badge/popup), -32001 for stale sessions, BiDi-drop reset,
+ *     valid input.performActions, insertText as an argument, BidiClient
+ *     socket identity, per-server tokens + migration, no-downgrade
+ *     candidates, contextDestroyed -> tab_detached, guarded FIFO pairing,
+ *     Browser.close never closes the user's window.
+ *
+ * The harness runs the REAL background.js in every env (loadExtension) and a
+ * fake Remote Agent is wired to any socket dialing a BiDi URL.
  *
  * Usage: node test/unit-ff.mjs
  */
@@ -48,11 +57,26 @@ class FakeWebSocket {
     this.bufferedAmount = 0;
     this.other = null;
     this._sent = [];
+    FakeWebSocket.created.push(this);
+    // A socket dialing the Remote Agent gets a FakeBiDi server wired in at
+    // construction, so background.js's own boot-time BidiClient.connect()
+    // completes the session.new handshake like it does in real Firefox.
+    if (FakeWebSocket.isBidiUrl(url)) {
+      const server = new FakeWebSocket('fake-bidi-server');
+      server.readyState = FakeWebSocket.OPEN;
+      server.onmessage = e => bidiServerOnMessage(server, e.data);
+      server.other = this;
+      this.other = server;
+    }
+    if (url === 'fake-bidi-server') return;
     setTimeout(() => {
+      if (this.readyState !== FakeWebSocket.CONNECTING) return;
       this.readyState = FakeWebSocket.OPEN;
       if (this.onopen) this.onopen();
     }, 5);
   }
+  static created = [];
+  static isBidiUrl(url) { return /\/session$/.test(String(url || '')); }
   send(data) {
     if (this.readyState !== FakeWebSocket.OPEN) return;
     let msg;
@@ -82,16 +106,16 @@ function chromeEvent() {
 function makeChromeMock() {
   const storage = new Map();
   const chrome = {
-    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    action: { setBadgeText: (o) => chrome._badges.push(o && o.text), setBadgeBackgroundColor: () => {} },
     runtime: {
       id: 'navigator-browser-relay@navigator.local',
       getManifest: () => ({ version: '0.1.0' }),
       getURL: p => 'moz-extension://abc/' + p,
       lastError: null,
-      onMessage: { addListener: () => {} },
-      onInstalled: { addListener: () => {} },
-      onStartup: { addListener: () => {} },
-      sendMessage: () => Promise.resolve({})
+      onMessage: chromeEvent(),
+      onInstalled: chromeEvent(),
+      onStartup: chromeEvent(),
+      sendMessage: (msg) => { chrome._broadcasts.push(msg); return Promise.resolve({}); }
     },
     tabs: {
       query: (opts, cb) => cb([
@@ -102,8 +126,9 @@ function makeChromeMock() {
       create: (opts, cb) => cb && cb({ id: 99, url: opts.url, active: false, windowId: 1, index: 2 }),
       update: (id, opts, cb) => cb && cb(),
       remove: (id, cb) => cb && cb(),
-      hide: (ids, cb) => cb && cb(),
-      show: (ids, cb) => cb && cb(),
+      // Real Firefox shape: promise-only; a callback argument throws synchronously.
+      hide: (...args) => { if (args.length > 1) throw new Error('Incorrect argument types for tabs.hide.'); return Promise.resolve([]); },
+      show: (...args) => { if (args.length > 1) throw new Error('Incorrect argument types for tabs.show.'); return Promise.resolve(); },
       onCreated: chromeEvent(),
       onRemoved: chromeEvent(),
       onReplaced: chromeEvent(),
@@ -118,7 +143,7 @@ function makeChromeMock() {
       },
       remove: (id, cb) => cb && cb()
     },
-    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: chromeEvent() },
     storage: {
       local: {
         get: (keys, cb) => {
@@ -135,6 +160,8 @@ function makeChromeMock() {
     }
   };
   chrome._storage = storage;   // expose for tests that simulate suspend/shared storage
+  chrome._broadcasts = [];     // runtime.sendMessage payloads (popup pushes)
+  chrome._badges = [];         // badge texts set, in order
   return chrome;
 }
 
@@ -199,12 +226,21 @@ function buildEnv() {
   return buildEnvFromChrome(makeChromeMock());
 }
 
-function loadExtension(sandbox) {
+/**
+ * Load the modules in background.html order, then (by default) run the REAL
+ * background.js — exactly what Firefox's event page does. The harness used
+ * to wire BidiClient -> Mapper itself, which hid that background.js had lost
+ * that wiring (no CDP events, no tab pairing, no badge in real Firefox).
+ * Pass { background: false } only for tests that set up storage/listener
+ * mocks first and then run background.js themselves.
+ */
+function loadExtension(sandbox, opts = {}) {
   LOAD_ORDER.forEach(rel => {
     vm.runInContext(readFileSync(`${ROOT}${rel}`, 'utf8'), sandbox, { filename: rel });
   });
-  // background.js wires this listener — replicate inline for the harness
-  sandbox.BidiClient.setListener(ev => sandbox.Mapper.handleBiDiEvent(ev));
+  if (opts.background !== false) {
+    vm.runInContext(readFileSync(`${ROOT}background.js`, 'utf8'), sandbox, { filename: 'background.js' });
+  }
 }
 
 /** Start a relay session: extension connects; returns [serverWs, clientWs, env]. */
@@ -235,6 +271,8 @@ function setBidiReply(method, result) {
 
 function attachBidi(env, url) {
   const client = env.BidiClient.getSocket();
+  // Already wired at construction (see FakeWebSocket) — reuse that server.
+  if (client && client.other) return [client.other, client, env];
   const server = new FakeWebSocket(url || 'ws://127.0.0.1:9222/session');
   server.readyState = FakeWebSocket.OPEN;
   server.onmessage = e => bidiServerOnMessage(server, e.data);
@@ -346,7 +384,7 @@ function bidiCommands(clientWs, method) {
 // harness (Chrome test 33) so the two extensions cannot drift on this path.
 {
   const env = buildEnv();
-  loadExtension(env);
+  loadExtension(env, { background: false });
   const listeners = { installed: [], startup: [], message: [], alarm: [] };
   env.chrome.runtime.onInstalled = { addListener: (f) => listeners.installed.push(f) };
   env.chrome.runtime.onStartup = { addListener: (f) => listeners.startup.push(f) };
@@ -1093,7 +1131,7 @@ console.log('Navigator Browser Relay — Firefox (BiDi) standalone unit tests\n'
   const env = buildEnv();
   loadExtension(env);
   const hidden = [];
-  env.chrome.tabs.hide = (ids, cb) => { hidden.push(ids); cb && cb(); };
+  env.chrome.tabs.hide = (...args) => { if (args.length > 1) throw new Error('Incorrect argument types for tabs.hide.'); hidden.push(args[0]); return Promise.resolve([]); };
   env.CDPSessionManager.noteContextCreated('ctx-win-1', { window: true });
   env.CDPSessionManager.noteContextCreated('ctx-tab-1');
   env.CDPSessionManager.handleTabCreated({ id: 30 }); // pairs ctx-win-1
@@ -1319,7 +1357,7 @@ console.log('Navigator Browser Relay — Firefox (BiDi) standalone unit tests\n'
 
   // Fresh install: no stored name.
   const env1 = buildEnvFromChrome(share(makeChromeMock()));
-  loadExtension(env1);
+  loadExtension(env1, { background: false });
   const send1 = bootBackground(env1);
   const snap1 = await send1({ type: 'popup-query' });
   const generated = snap1 && snap1.browserName;
@@ -1343,7 +1381,7 @@ console.log('Navigator Browser Relay — Firefox (BiDi) standalone unit tests\n'
 
   // Worker / event page is killed and restarted from the same storage.
   const env2 = buildEnvFromChrome(share(makeChromeMock()));
-  loadExtension(env2);
+  loadExtension(env2, { background: false });
   const send2 = bootBackground(env2);
   const snapAfterRestart = await send2({ type: 'popup-query' });
   test('36d. after a worker restart the popup still shows the typed name (was "Firefox")', () =>
@@ -1412,7 +1450,7 @@ const tabListPushes = (client) => client._sent.filter((m) => m.type === 'tab_lis
 // 40. watch()
 {
   const env = buildEnv();
-  loadExtension(env);
+  loadExtension(env, { background: false });
   const { client } = await connectedRelay(env);
   env.TabList.watch();
   env.TabList.watch(); // idempotent: listeners registered once
@@ -1465,7 +1503,7 @@ const tabListPushes = (client) => client._sent.filter((m) => m.type === 'tab_lis
 // 41. A throwing watch() must not cost background init its other listeners.
 {
   const env = buildEnv();
-  loadExtension(env);
+  loadExtension(env, { background: false });
   const listeners = { message: 0, alarm: 0, startup: 0 };
   env.chrome.runtime.onMessage = { addListener: () => { listeners.message++; } };
   env.chrome.runtime.onStartup = { addListener: () => { listeners.startup++; } };
@@ -1602,7 +1640,7 @@ for (const [code, label] of [[4007, 'hello timeout'], [4008, 'protocol error']])
 // 48. Keepalive alarm re-dials an idle paired browser.
 {
   const env = buildEnv();
-  loadExtension(env);
+  loadExtension(env, { background: false });
   await new Promise((res) => env.Config.saveServerUrl('ws://relay', res));
   await new Promise((res) => env.Config.saveSessionToken('tok-paired', res));
   await new Promise((res) => env.Config.setAutoConnect(true, res));
@@ -1629,7 +1667,7 @@ for (const [code, label] of [[4007, 'hello timeout'], [4008, 'protocol error']])
   // After an explicit disconnect (auto-connect off) a restarted worker's alarm
   // must not dial on its own.
   const env = buildEnv();
-  loadExtension(env);
+  loadExtension(env, { background: false });
   await new Promise((res) => env.Config.saveServerUrl('ws://relay', res));
   await new Promise((res) => env.Config.saveSessionToken('tok-paired', res));
   await new Promise((res) => env.Config.setAutoConnect(false, res));
@@ -1641,6 +1679,430 @@ for (const [code, label] of [[4007, 'hello timeout'], [4008, 'protocol error']])
   await sleep(40);
   test('48c. with auto-connect off the alarm leaves it disconnected', () =>
     env.ConnectionManager.isIdle() && env.State.getWs() === null);
+}
+
+// ---------------------------------------------------------------- plan 87 regressions
+//
+// 60. background.js wiring (restored after commit 13802c7 dropped it)
+// 61. stale / unknown sessionId -> -32001, never the current tab
+// 62. BiDi drop resets currentTabId and tells the relay (tab_detached)
+// 63. input.performActions is valid BiDi (ids, origin, ints, key code points)
+// 64. Input.insertText passes text as an argument (callFunction)
+// 65. BidiClient: one in-flight connect, per-socket guards and pending
+// 66. session tokens bound to the server + legacy migration (no re-PIN)
+// 67. candidate URLs never downgrade; bare host tries wss first
+// 68. contextDestroyed removes sessions and sends tab_detached
+// 69. tabs.onCreated pairs only while one of our creates is in flight
+
+/** Send a relay-side CDP command and return the extension's reply. */
+async function cdp(env, client, msg, wait = 80) {
+  await env.routeCDPCommand(msg);
+  await sleep(wait);
+  return relayReply(client, msg.id);
+}
+
+// 60. The real background.js wires BiDi events, tab pairing, badge + popup.
+{
+  const [client, env, bidiServer] = await bootBidiEnv();
+  await sleep(60);
+  const chrome = env.chrome;
+  test('60a. background.js registered tabs.onCreated pairing (+ TabList watch)', () =>
+    chrome.tabs.onCreated.listeners.length === 2);
+
+  // A BiDi event over the wire reaches navigator only through background.js's
+  // BidiClient.setListener -> Mapper wiring (the harness no longer wires it).
+  const sess = await env.CDPSessionManager.attachToTarget('ctx-1');
+  bidiServer.send(JSON.stringify({ type: 'event', method: 'browsingContext.load', params: { context: 'ctx-1', navigation: 'n1', url: 'https://x.test' } }));
+  await sleep(40);
+  test('60b. a BiDi load event reaches navigator as a session-scoped cdp_event', () =>
+    client._sent.some(m => m.type === 'cdp_event' && m.method === 'Page.loadEventFired' && m.sessionId === sess.sessionId));
+
+  // createTarget + the tab Firefox opens for it -> paired and hidden.
+  const hidden = [];
+  chrome.tabs.hide = (...args) => { if (args.length > 1) throw new Error('Incorrect argument types for tabs.hide.'); hidden.push(args[0]); return Promise.resolve([]); };
+  const created = env.routeCDPCommand({ id: 601, method: 'Target.createTarget', params: { url: 'about:blank' }, sessionId: null });
+  await sleep(1); // the create is on the wire; Firefox's tab shows up before the reply
+  chrome.tabs.onCreated.fire({ id: 77, url: 'about:blank', windowId: 1 });
+  const res = await created;
+  await sleep(20);
+  const ctx = res && res.result && res.result.targetId;
+  test('60c. tabs.onCreated pairs the created context with its tab and hides it', () =>
+    !!ctx && env.CDPSessionManager.tabIdForContext(ctx) === 77 && hidden.length === 1);
+
+  // Connection state -> badge + popup broadcast.
+  chrome._badges.length = 0; chrome._broadcasts.length = 0;
+  const server = client.other;
+  server.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-60' }));
+  await sleep(30);
+  test('60d. ConnectionManager listener updates the badge and pushes to the popup', () =>
+    chrome._badges.includes('ON') && chrome._broadcasts.some(m => m.type === 'stateUpdate'));
+
+  chrome._broadcasts.length = 0;
+  env.BidiClient.getSocket().close(1006, 'gone');
+  await sleep(10);
+  test('60e. BiDi status changes reach the popup', () =>
+    chrome._broadcasts.some(m => m.type === 'bidi-status-changed'));
+}
+
+// 61. Unknown / stale sessionId -> -32001; no BiDi command; never the current tab.
+{
+  const [client, env] = await bootBidiEnv();
+  await sleep(60);
+  const sess = await env.CDPSessionManager.attachToTarget('tab-1'); // sets currentTabId
+  await sleep(20);
+  const before = bidiCommands(env.BidiClient.getSocket(), 'script.evaluate').length;
+  const reply = await cdp(env, client, { id: 611, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'STALE-SESSION' });
+  const after = bidiCommands(env.BidiClient.getSocket(), 'script.evaluate').length;
+  test('61a. unknown sessionId -> {code:-32001, "Session with given id not found"}', () =>
+    !!reply && reply.error && reply.error.code === -32001 &&
+    reply.error.message === 'Session with given id not found' && reply.sessionId === 'STALE-SESSION');
+  test('61b. ...and nothing was sent to the current tab', () =>
+    before === after && env.State.getCurrentTabId() === 1 && !!sess.sessionId);
+  await env.CDPSessionManager.detach(sess.sessionId);
+  const detached = await cdp(env, client, { id: 612, method: 'Page.navigate', params: { url: 'https://x.test' }, sessionId: sess.sessionId });
+  test('61c. a detached session id is stale too', () => detached && detached.error && detached.error.code === -32001);
+}
+
+// 62. BiDi drop: sessions die, currentTabId resets, relay hears tab_detached.
+{
+  const [client, env] = await bootBidiEnv();
+  await sleep(60);
+  const sess = await env.CDPSessionManager.attachToTarget('tab-1');
+  await sleep(20);
+  env.BidiClient.getSocket().close(1006, 'firefox quit');
+  await sleep(10);
+  test('62a. a BiDi drop clears State.currentTabId', () => env.State.getCurrentTabId() === null);
+  test('62b. the relay is told the attached tab detached', () =>
+    client._sent.some(m => m.type === 'tab_detached' && m.tabId === 1 && m.reason === 'bidi_disconnected'));
+  // BiDi comes back (lazily, on the next command); the old session id stays dead.
+  const reply = await cdp(env, client, { id: 621, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: sess.sessionId }, 120);
+  test('62c. the pre-drop session id is answered -32001 after reconnect', () =>
+    reply && reply.error && reply.error.code === -32001);
+}
+
+// 63. input.performActions shapes.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  const M = env.Mapper;
+  const mouse = M.translateCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10.6, y: 20.2, button: 'right', clickCount: 1 }, 'ctx-m');
+  const src = mouse.params.actions[0];
+  const mv = src.actions[0], dn = src.actions[1];
+  test('63a. mouse: context set, string source id, origin "viewport", integer coords, right=2', () =>
+    mouse.params.context === 'ctx-m' && typeof src.id === 'string' && src.type === 'pointer' &&
+    mv.origin === 'viewport' && mv.x === 11 && mv.y === 20 && dn.type === 'pointerDown' && dn.button === 2 &&
+    !('clickCount' in dn));
+  const back = M.translateCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 1, y: 1, button: 'back' }, 'c');
+  test('63b. mouse back button -> 3', () => back.params.actions[0].actions[1].button === 3);
+  const wheel = M.translateCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 5.5, y: 6, deltaX: 0, deltaY: 120.4 }, 'c');
+  const sc = wheel.params.actions[0];
+  test('63c. mouseWheel -> wheel source scroll with integer deltas', () =>
+    sc.type === 'wheel' && typeof sc.id === 'string' && sc.actions[0].type === 'scroll' &&
+    sc.actions[0].deltaY === 120 && sc.actions[0].x === 6 && sc.actions[0].origin === 'viewport');
+
+  const key = (p) => M.translateCommand('Input.dispatchKeyEvent', p, 'ctx-k').params;
+  const enter = key({ type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r' });
+  const ks = enter.actions[0];
+  test('63d. key source id is a string distinct from the pointer and wheel ids; context set', () =>
+    ks.type === 'key' && typeof ks.id === 'string' && ks.id !== src.id && ks.id !== sc.id && enter.context === 'ctx-k');
+  test('63e. Enter (text "\\r") -> U+E007, not the text', () => ks.actions[0].type === 'keyDown' && ks.actions[0].value === '');
+  const named = [['Backspace', ''], ['Tab', ''], ['Escape', ''], ['ArrowDown', ''],
+    ['ArrowLeft', ''], ['Delete', ''], ['Home', ''], ['End', ''], ['PageUp', ''],
+    ['PageDown', ''], ['F1', ''], ['F12', ''], ['Shift', ''], ['Control', ''],
+    ['Alt', ''], ['Meta', '']];
+  const bad = named.filter(([k, v]) => key({ type: 'rawKeyDown', key: k }).actions[0].actions[0].value !== v);
+  test('63f. named keys map to WebDriver code points (' + (bad.map(b => b[0]).join(',') || 'all ok') + ')', () => bad.length === 0);
+  test('63g. ShiftRight (by code) -> U+E050', () =>
+    key({ type: 'keyDown', key: 'Shift', code: 'ShiftRight' }).actions[0].actions[0].value === '');
+  const a = key({ type: 'keyDown', key: 'a', code: 'KeyA', text: 'a' }).actions[0].actions;
+  const A = key({ type: 'keyDown', key: 'A', code: 'KeyA', text: 'A' }).actions[0].actions;
+  test('63h. printable keys use their text; no `code` field leaks into the action', () =>
+    a.length === 1 && a[0].value === 'a' && A[0].value === 'A' && !('code' in a[0]));
+  const up = key({ type: 'keyUp', key: 'Enter', code: 'Enter' }).actions[0].actions;
+  const upA = key({ type: 'keyUp', key: 'a', code: 'KeyA' }).actions[0].actions;
+  test('63i. keyUp (no text) lifts by key name', () =>
+    up.length === 1 && up[0].type === 'keyUp' && up[0].value === '' && upA[0].value === 'a');
+  const multi = key({ type: 'keyDown', key: 'Unidentified', text: 'ñé' });
+  const emoji = key({ type: 'keyDown', key: '😀', text: '😀' }).actions[0].actions;
+  test('63j. Unidentified key with text types each code point; astral chars stay whole', () =>
+    multi.actions[0].actions[0].value === '' && emoji.length === 1 && emoji[0].value === '😀');
+  const unknown = key({ type: 'rawKeyDown', key: 'AudioVolumeUp' }).actions[0].actions;
+  test('63k. an unmappable key becomes a pause, never an invalid multi-char value', () =>
+    unknown.length === 1 && unknown[0].type === 'pause');
+  const chr = key({ type: 'char', text: 'xy' }).actions[0].actions;
+  test('63l. char types its text', () => chr.map(x => x.type + x.value).join() === 'keyDownx,keyUpx,keyDowny,keyUpy');
+}
+
+// 64. Input.insertText -> script.callFunction with the text as an argument.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  const nasty = "it's \\ a \"test\"\r\nline sep ${x} `t` </script>";
+  const t = env.Mapper.translateCommand('Input.insertText', { text: nasty }, 'ctx-i');
+  test('64a. insertText uses script.callFunction with a string argument (no source splicing)', () =>
+    t.method === 'script.callFunction' && t.params.target.context === 'ctx-i' &&
+    t.params.arguments.length === 1 && t.params.arguments[0].type === 'string' &&
+    t.params.arguments[0].value === nasty && t.params.functionDeclaration.indexOf('test') === -1);
+  test('64b. CDP result is an empty object', () =>
+    JSON.stringify(env.Mapper.transformCommandResult('Input.insertText', { type: 'success', result: { type: 'string', value: 'inserted' } })) === '{}');
+
+  // Run the injected function against a tiny fake DOM.
+  const run = (active, execOk) => {
+    class HTMLInputElement {} class HTMLTextAreaElement {}
+    const dom = {
+      HTMLInputElement, HTMLTextAreaElement,
+      InputEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+      document: { activeElement: null, execCommand: () => execOk },
+      window: { getSelection: () => null }
+    };
+    const el = active === 'input' ? Object.assign(new HTMLInputElement(), {
+      value: 'ab', selectionStart: 1, selectionEnd: 1, events: [],
+      setRangeText(txt, s0, e0) { this.value = this.value.slice(0, s0) + txt + this.value.slice(e0); },
+      dispatchEvent(e) { this.events.push(e.type); }
+    }) : { isContentEditable: false, textContent: 'PAGE', dispatchEvent() {} };
+    dom.document.activeElement = el;
+    const fn = vm.runInNewContext('(' + env.Mapper.INSERT_TEXT_FUNCTION + ')', dom);
+    return { out: fn(nasty), el };
+  };
+  const field = run('input', false);
+  const body = run('body', true);
+  test('64c. fallback inserts the exact text at the caret and fires input', () =>
+    field.out === 'inserted' && field.el.value === 'a' + nasty + 'b' && field.el.events.includes('input'));
+  test('64d. a non-editable focus is left untouched (used to overwrite its textContent)', () =>
+    body.out === 'not-editable' && body.el.textContent === 'PAGE');
+}
+
+// 65. BidiClient lifecycle: shared connect, per-socket identity + pending.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  FakeWebSocket.created.length = 0;
+  const p1 = env.BidiClient.send('browsingContext.getTree', {});
+  const p2 = env.BidiClient.send('browsingContext.getTree', {});
+  const p3 = env.BidiClient.send('browsingContext.getTree', {});
+  const results = await Promise.allSettled([p1, p2, p3]);
+  const bidiSockets = FakeWebSocket.created.filter(w => FakeWebSocket.isBidiUrl(w.url));
+  test('65a. concurrent sends while disconnected open ONE socket and all succeed', () =>
+    bidiSockets.length === 1 && results.every(r => r.status === 'fulfilled' && r.value.contexts));
+
+  {
+    // Replace a still-opening socket (popup "Connect BiDi" with another URL),
+    // then let the old socket's close arrive late: the new session survives.
+    const e = buildEnv();
+    loadExtension(e, { background: false });
+    e.BidiClient.connect('ws://127.0.0.1:9222/session');
+    const oldWs = e.BidiClient.getSocket();
+    const oldOnclose = oldWs.onclose;
+    oldWs.onclose = null; // hold its close back
+    let connected = null;
+    e.BidiClient.connect('ws://127.0.0.1:9333/session', (r) => { connected = r; });
+    await sleep(40);
+    const newWs = e.BidiClient.getSocket();
+    const newSession = e.BidiClient.getSessionId();
+    e.CDPSessionManager.addContextMapping('ctx-keep', 5);
+    // An in-flight request on the NEW socket that the old close must not reject.
+    newWs.other.onmessage = () => {}; // server stops answering
+    let pendingRejected = false;
+    const inflight = e.BidiClient.send('script.evaluate', {}, 300).catch(() => { pendingRejected = true; });
+    await sleep(10);
+    oldOnclose.call(oldWs, { code: 1006, reason: 'late' });
+    await sleep(20);
+    test('65b. a replaced socket\'s late close keeps the new session, its maps and its pending', () =>
+      !!connected && connected.success && newWs !== oldWs && !!newSession && e.BidiClient.getSessionId() === newSession &&
+      e.BidiClient.isConnected() && e.CDPSessionManager.tabIdForContext('ctx-keep') === 5 && !pendingRejected);
+    newWs.close(1000, 'bye');
+    await inflight;
+    test('65c. the live socket\'s own close rejects its pending requests', () => pendingRejected && !e.BidiClient.isConnected());
+  }
+
+  // BiDi spec error shape: { type:'error', error:'<code>', message }.
+  const env2 = buildEnv();
+  loadExtension(env2);
+  await sleep(40);
+  const ws2 = env2.BidiClient.getSocket();
+  const server2 = ws2.other;
+  server2.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    setTimeout(() => server2.send(JSON.stringify({ type: 'error', id: m.id, error: 'no such frame', message: 'Browsing context ctx-x not found' })), 2);
+  };
+  const err = await env2.BidiClient.send('browsingContext.activate', { context: 'ctx-x' }).catch(e => e);
+  test('65d. spec-shaped BiDi errors keep their message', () => err && /ctx-x not found/.test(err.message));
+}
+
+// 66. Session tokens are bound to their server; legacy installs migrate.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  const K = env.Config.serverKey;
+  test('66a. serverKey: scheme-insensitive lowercase host:port identity', () =>
+    K('WSS://Relay.Example:1994/relay') === 'relay.example:1994' && K('ws://relay.example:1994') === 'relay.example:1994' &&
+    K('http://relay.example:1994/') === 'relay.example:1994' && K('10.69.1.164') === '10.69.1.164:1994' &&
+    K('ws://relay') === 'relay:80' && K('wss://relay') === 'relay:443' && K('[::1]:1994') === '[::1]:1994' && K('') === '');
+
+  // A pre-plan-87 install: one legacy token + a saved URL. Booting migrates it
+  // under that server and the reconnect presents it — no new PIN.
+  const legacy = buildEnv();
+  legacy.chrome._storage.set('serverUrl', '10.69.1.164:1994');
+  legacy.chrome._storage.set('sessionToken', 'tok-legacy');
+  legacy.chrome._storage.set('autoConnect', true);
+  loadExtension(legacy);
+  await sleep(40);
+  const map = legacy.chrome._storage.get('sessionTokens');
+  const hello = legacy.State.getWs() && legacy.State.getWs()._sent.find(m => m.type === 'navigator-hello');
+  test('66b. legacy sessionToken migrates under the saved server and auto-reconnects with it', () =>
+    map && map['10.69.1.164:1994'] === 'tok-legacy' && !legacy.chrome._storage.has('sessionToken') &&
+    !!hello && hello.sessionToken === 'tok-legacy');
+
+  // Pair with server A, then point the browser at server B: B never sees A's token.
+  const [serverA, clientA, e3] = await startRelay();
+  serverA.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-A' }));
+  await sleep(30);
+  await new Promise(res => e3.Config.saveServerUrl('ws://other-server:1994', res));
+  e3.ConnectionManager.connect();
+  await sleep(30);
+  const helloB = e3.State.getWs()._sent.find(m => m.type === 'navigator-hello');
+  test('66c. the token is only sent to the server that issued it', () =>
+    !!helloB && !('sessionToken' in helloB) && e3.chrome._storage.get('sessionTokens')['relay:80'] === 'tok-A');
+  const [serverB] = wireRelay(e3);
+  serverB.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-B' }));
+  await sleep(30);
+  e3.State.getWs().onclose({ code: 4001, reason: 'bad token' });
+  await sleep(20);
+  const after = e3.chrome._storage.get('sessionTokens');
+  test('66d. 4001 clears only that server\'s token', () =>
+    after['relay:80'] === 'tok-A' && !after['other-server:1994']);
+  e3.ConnectionManager.disconnect();
+
+  // The popup's paired flag reflects the token of the server it shows.
+  const q = (msg) => new Promise(res => { e3.chrome.runtime.onMessage.fire(msg, {}, res); });
+  const snapB = await q({ type: 'popup-query' });
+  await new Promise(res => e3.Config.saveServerUrl('ws://relay', res));
+  e3.State.getState().serverUrl = '';
+  const snapA = await q({ type: 'popup-query' });
+  test('66e. popup paired = holds a token for the shown server', () =>
+    snapB && snapB.paired === false && snapA && snapA.paired === true);
+}
+
+// 67. Candidate URLs.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  const C = (raw, secure) => env.ConnectionManager.buildCandidateUrls(raw, secure).join(' ');
+  test('67a. wss:// and https:// are dialed as-is, never downgraded to ws://', () =>
+    C('wss://h:1994/relay') === 'wss://h:1994/relay' && C('https://h:1994') === 'wss://h:1994/relay');
+  test('67b. a bare host tries wss first, then ws (default port 1994)', () =>
+    C('10.0.0.5') === 'wss://10.0.0.5:1994/relay ws://10.0.0.5:1994/relay' &&
+    C('10.0.0.5:2000') === 'wss://10.0.0.5:2000/relay ws://10.0.0.5:2000/relay');
+  test('67c. a bare host once reached over wss never falls back to ws', () =>
+    C('10.0.0.5', true) === 'wss://10.0.0.5:1994/relay');
+  test('67d. explicit ws:// / http:// may still try wss; path check ignores the host name', () =>
+    C('ws://h:1994') === 'ws://h:1994/relay wss://h:1994/relay' &&
+    C('http://relay.example.com:1994') === 'ws://relay.example.com:1994/relay wss://relay.example.com:1994/relay' &&
+    C('ws://h:1994/relay') === 'ws://h:1994/relay wss://h:1994/relay');
+
+  // Authenticating over wss marks the server secure.
+  const [server, client, e2] = await startRelay();
+  await new Promise(res => e2.Config.saveServerUrl('10.0.0.9', res));
+  e2.ConnectionManager.connect();
+  await sleep(30);
+  const [srv] = wireRelay(e2);
+  const dialed = e2.State.getWs().url;
+  srv.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-s' }));
+  await sleep(30);
+  test('67e. a bare host dials wss first and, once authenticated, is remembered secure', () =>
+    dialed === 'wss://10.0.0.9:1994/relay' && (e2.chrome._storage.get('secureServers') || {})['10.0.0.9:1994'] === true);
+  e2.ConnectionManager.disconnect();
+}
+
+// 68. contextDestroyed removes sessions + mapping and sends tab_detached.
+{
+  const [client, env, bidiServer] = await bootBidiEnv();
+  await sleep(60);
+  const sess = await env.CDPSessionManager.attachToTarget('tab-1');
+  const other = await env.CDPSessionManager.attachToTarget('ctx-unpaired-a');
+  const other2 = await env.CDPSessionManager.attachToTarget('ctx-unpaired-b');
+  const ctx = sess.contextId;
+  bidiServer.send(JSON.stringify({ type: 'event', method: 'browsingContext.contextDestroyed', params: { context: ctx } }));
+  await sleep(40);
+  test('68a. the destroyed context\'s session and tab mapping are gone', () =>
+    !env.CDPSessionManager.findBySession(sess.sessionId) && env.CDPSessionManager.contextIdForTab(1) === null &&
+    env.State.getCurrentTabId() !== 1);
+  test('68b. the relay gets tab_detached for the tab (Chrome message shape)', () =>
+    client._sent.some(m => m.type === 'tab_detached' && m.tabId === 1 && m.reason === 'target_closed'));
+  const reply = await cdp(env, client, { id: 681, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: sess.sessionId });
+  test('68c. commands on the dead session get -32001', () => reply && reply.error && reply.error.code === -32001);
+  // Closing one unpaired target must not drop every other unpaired session.
+  await env.routeCDPCommand({ id: 682, method: 'Target.closeTarget', params: { targetId: 'ctx-unpaired-a' }, sessionId: null });
+  await sleep(40);
+  test('68d. closeTarget on an unpaired target keeps the other unpaired sessions', () =>
+    !env.CDPSessionManager.findBySession(other.sessionId) && !!env.CDPSessionManager.findBySession(other2.sessionId));
+}
+
+// 69. FIFO pairing only for our own creates.
+{
+  const env = buildEnv();
+  loadExtension(env);
+  await sleep(40);
+  const SM = env.CDPSessionManager;
+  // The user opens a tab by hand; nothing of ours is in flight.
+  env.chrome.tabs.onCreated.fire({ id: 55, url: 'about:newtab' });
+  SM.beginCreate();
+  SM.noteContextCreated('ctx-ours');
+  SM.endCreate();
+  env.chrome.tabs.onCreated.fire({ id: 56, url: 'about:blank' });
+  test('69a. a hand-opened tab is never paired with the next created context', () =>
+    SM.tabIdForContext('ctx-ours') === 56 && SM.contextIdForTab(55) === null);
+  // Tab first, reply second (the other arrival order) still pairs.
+  SM.beginCreate();
+  env.chrome.tabs.onCreated.fire({ id: 57, url: 'about:blank' });
+  SM.noteContextCreated('ctx-ours-2');
+  SM.endCreate();
+  test('69b. tab-before-reply ordering pairs too', () => SM.tabIdForContext('ctx-ours-2') === 57);
+}
+
+// 70. Browser.close never closes the user's window; only agent-created contexts.
+{
+  const [client, env] = await bootBidiEnv();
+  await sleep(60);
+  let removedWindows = 0;
+  env.chrome.windows.remove = (id, cb) => { removedWindows++; cb && cb(); };
+  const refused = await cdp(env, client, { id: 701, method: 'Browser.close', params: {}, sessionId: null });
+  test('70a. with nothing agent-created, Browser.close refuses and closes no window', () =>
+    refused && refused.error && /refused/.test(refused.error.message) && removedWindows === 0);
+  const made = await env.routeCDPCommand({ id: 702, method: 'Target.createTarget', params: { url: 'about:blank' }, sessionId: null });
+  await sleep(30);
+  const ctx = made.result.targetId;
+  const closed = await cdp(env, client, { id: 703, method: 'Browser.close', params: {}, sessionId: null }, 60);
+  const closes = bidiCommands(env.BidiClient.getSocket(), 'browsingContext.close');
+  test('70b. Browser.close closes only the created context, never a window', () =>
+    closed && closed.result && !closed.error && closes.length === 1 && closes[0].params.context === ctx &&
+    removedWindows === 0 && env.CDPSessionManager.getCreatedContexts().length === 0);
+}
+
+// 71. Window context ids are unique even when created in the same millisecond.
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  env.Config.setOpenInWindow(true, () => {});
+  const ids = [];
+  for (let i = 0; i < 5; i++) {
+    const r = await env.routeCDPCommand({ id: 710 + i, method: 'Target.createBrowserContext', params: {}, sessionId: null });
+    ids.push(r.result.browserContextId);
+  }
+  test('71. createBrowserContext ids never collide', () => new Set(ids).size === 5 && ids.every(i => /^window-/.test(i)));
+}
+
+// 72. tabs.hide/show are promise-only in Firefox; isolation must call them that
+// way and must never throw into Target.createTarget (found on a real Firefox 158).
+{
+  const env = buildEnv();
+  loadExtension(env, { background: false });
+  let threw = null;
+  try { env.TabIsolation.isolate(42); env.TabIsolation.unisolate(42); } catch (e) { threw = e; }
+  env.chrome.tabs.hide = () => Promise.reject(new Error('tab is not hideable'));
+  try { env.TabIsolation.isolate(43); } catch (e) { threw = threw || e; }
+  await sleep(10);
+  test('72. TabIsolation uses the promise form and swallows hide/show failures', () => threw === null);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

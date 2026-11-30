@@ -70,7 +70,7 @@ WebDriver BiDi is required for anything to work — launch Firefox with
 | `manifest.json` | MV3, `background.page` event page (`background.html` via `<script>` tags — NOT `importScripts`, which is undefined in a page/document context and crashes the background), `tabs`/`storage`/`alarms`/`tabHide` |
 | `background.html` | loads every module as a classic `<script>` in dependency order on the event page's global scope |
 | `background.js` | wiring: relay state → badge/popup, BiDi events → `Mapper`, keepalive alarm |
-| `utils/config.js` | storage-backed config: server URL, `browserName 'Firefox'`, BiDi URL, token |
+| `utils/config.js` | storage-backed config: server URL, browser name, BiDi URL, per-server session tokens (`sessionTokens`, keyed by `serverKey()`) |
 | `utils/helpers.js` | session-id/short-id gen, tab-target-id parsing |
 | `core/state.js` | relay + BiDi connection state, attached tabs, CDP clients, timers |
 | `core/connection-manager.js` | **relay WS** to navigator — PIN flow, hello, `cdp_command` → `routeCDPCommand`, `cdp_event` out |

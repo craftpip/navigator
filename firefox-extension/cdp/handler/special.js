@@ -38,12 +38,19 @@ var SpecialHandler = (function() {
       (params.browserContextId && params.browserContextId !== 'default'));
     return Config.promisifiedGetOpenInWindow().then(function(flag) {
       var type = (wantWindow || flag === true) ? 'window' : 'tab';
+      // Bracket the create so only the tab it opens (tabs.onCreated may fire
+      // before or after this reply) is paired with the new context.
+      CDPSessionManager.beginCreate();
       return BidiClient.send('browsingContext.create', {
         type: type
       }).then(function(res) {
-        var contextId = res.context;
-        if (!contextId) throw new Error('Failed to create context');
+        var contextId = res && res.context;
+        if (!contextId) {
+          CDPSessionManager.endCreate();
+          throw new Error('Failed to create context');
+        }
         CDPSessionManager.noteContextCreated(contextId, { window: type === 'window' });
+        CDPSessionManager.endCreate();
         if (needsNavigate) {
           return BidiClient.send('browsingContext.navigate', {
             context: contextId,
@@ -54,6 +61,9 @@ var SpecialHandler = (function() {
           });
         }
         return { targetId: contextId };
+      }, function(err) {
+        CDPSessionManager.endCreate(); // the create itself failed
+        throw err;
       });
     });
   }
@@ -81,7 +91,10 @@ var SpecialHandler = (function() {
         context: res.contextId,
         promptUnload: false
       }).then(function() {
-        CDPSessionManager.detachForTab(res.tabId);
+        // By context, never by tab: an unpaired target has tabId null, and
+        // detachForTab(null) used to drop EVERY unpaired session. Idempotent
+        // with the contextDestroyed event that usually lands first.
+        CDPSessionManager.handleContextDestroyed(res.contextId);
         return { success: true };
       });
     }).catch(function() {

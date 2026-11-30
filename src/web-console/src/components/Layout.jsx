@@ -63,7 +63,7 @@ export function Layout({
                 Status
               </button>
               <button
-                className={mode === "manage" ? "active" : ""}
+                className={mode === "manage" || mode === "manageClassic" ? "active" : ""}
                 onClick={() => setMode("manage")}
               >
                 Manage
@@ -155,11 +155,12 @@ export function Layout({
             <button
               className={`button live-toggle ${paused ? "paused" : status}`}
               onClick={() => setPaused(!paused)}
-              title="Pause live polling"
+              title={paused ? "Resume live updates" : "Pause live updates"}
+              aria-pressed={paused}
             >
               <i />
               {paused ? "PAUSED" : telemetry.ok ? "LIVE 2s" : "OFFLINE"}
-              {paused ? "[▶]" : "[⏸]"}
+              <span className="live-action">{paused ? "Resume" : "Pause"}</span>
             </button>
           )}
         </div>

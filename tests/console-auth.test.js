@@ -111,6 +111,14 @@ describe("helpers", () => {
     }
   });
 
+  it("safeNextPath rejects control chars / whitespace browsers strip into //host (plan 85 fix 4)", () => {
+    for (const bad of ["/\t/evil.com", "/\r/evil.com", "/\n/evil.com", "/ /evil.com", "/\u0000/evil.com", "/x\\evil", "/\u007f/evil.com"]) {
+      expect(safeNextPath(bad), JSON.stringify(bad)).toBe("/console");
+    }
+    expect(safeNextPath("/console/hints?q=a%20b#top")).toBe("/console/hints?q=a%20b#top");
+    expect(safeNextPath("/console/../console/login")).toBe("/console");
+  });
+
   it("parseCookies handles spacing, encoding and duplicates (first wins)", () => {
     expect(parseCookies("a=1; b=x%20y;c=3; a=9")).toEqual({ a: "1", b: "x y", c: "3" });
     expect(parseCookies(undefined)).toEqual({});

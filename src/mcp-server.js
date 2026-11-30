@@ -1,3 +1,5 @@
+// Must stay the first import: protects the stdio JSON-RPC channel (plan 90 S5).
+import { routeConsoleToStderr } from "./stdio-log-guard.js";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -17,7 +19,7 @@ import { DEFAULT_MAX_CHARS, MAX_CHARS_HARD_CAP, parseApiKeys } from "./config.js
 import { getBrowserManager, resolveBrowserParam, browserOwnership, builtinBrowserPrompt } from "./browser.js";
 import { relayServer } from "./relay-server.js";
 import { initCdpSharing, getCdpDiscoveryPayload, authorizeCdpKey, parseAllowedBrowsers, listShareableBrowserNames, cdpBaseUrl, recheckCdpPipes } from "./cdp-share.js";
-import { CONFIG_SCHEMA } from "./config-schema.js";
+import { CONFIG_SCHEMA, unsetValueFor } from "./config-schema.js";
 import { validateConfigValue, hotApplyConfig, getConfigEpoch, setEngineBoundaryListener, setWarmupBoundaryListener, setSearchQueueConfigListener } from "./config-manager.js";
 import { getEnvFilePath, parseEnvFile, readEnvFile, writeEnvFile, upsertEnvText, removeEnvKeysText, backupEnvFile, revertEnvFile, recordEnvChange, getEnvChangeHistory, latestBackupPath } from "./env-file.js";
 import { vncManager } from "./vnc-manager.js";
@@ -31,7 +33,7 @@ import { SAMPLE_PIXELS_CODE, asciiGridDims } from "./pixel-sampler.js";
 import { svgExtractor, capturePageAsSvg } from "./svg.js";
 import { rememberLink, getUrlForRefId, getLinkRefByUrl, getRememberedLinkRecord, clearLinkRefMemory } from "./ref-memory.js";
 import { LinkRefRewriter } from "./link-refs.js";
-import { normalizeResultEntries, truncateResultsText, formatOpenPageResponse, formatScreenshotResponse, formatCropResponse } from "./page-responses.js";
+import { normalizeResultEntries, truncateResultsText, formatOpenPageResponse, formatScreenshotResponse, formatCropResponse, availableOutputModes, resolveOutputMode } from "./page-responses.js";
 import { SUPPORTED_ENGINES, getEngineMetadata } from "./engines/index.js";
 import { WebSearchRequest, formatSearchMarkdown, isCacheableSearchPayload, isFailedSearch, parseSearchLimit } from "./web-search-tool.js";
 import { McpSessionRegistry } from "./mcp-sessions.js";
@@ -40,7 +42,14 @@ import { findDomainHint, findMatchingHints, findMatchingManagedHints, getDomainH
 import { getPostProcessorModels } from "./post-processor.js";
 import { parseCropArgs } from "./crop.js";
 import { assertAllowedUrls } from "./url-policy.js";
-import { getConsolePassword, checkConsoleAuth, consoleClientIp, shouldRenewConsoleToken, issueConsoleToken, consoleCookieHeader, clearConsoleCookieHeader, isConsolePublicPath, loginRateLimited, recordLoginFailure, clearLoginFailures, safeNextPath, safeEqual, renderLoginPage, redactUrlKeys, CONSOLE_LOGIN_LOGO_PATH } from "./console-auth.js";
+import { HttpRequestGuard } from "./http-guard.js";
+import { redactArgs, maskConsoleConfigPayload, dropMaskedSecretUpdates } from "./secret-redaction.js";
+import { ConsoleAccessPolicy } from "./console-access.js";
+import { parseJsonRpcText, dispatchJsonRpc } from "./jsonrpc.js";
+import { ExtractHtmlCache } from "./extract-html-cache.js";
+import { parseViewportArg, ViewportOverride } from "./viewport.js";
+import { ToolErrorClassifier } from "./tool-error-class.js";
+import { getConsolePassword, checkConsoleAuth, consoleClientIp, shouldRenewConsoleToken, issueConsoleToken, consoleCookieHeader, clearConsoleCookieHeader, isConsolePublicPath, loginRateLimited, recordLoginFailure, clearLoginFailures, safeNextPath, safeEqual, renderLoginPage, CONSOLE_LOGIN_LOGO_PATH } from "./console-auth.js";
 
 const require = createRequire(import.meta.url);
 const PACKAGE_JSON = require("../package.json");
@@ -109,6 +118,11 @@ const screenshotDownloadById = new Map();
 const screenshotStorageDir = path.join(process.cwd(), "screenshots");
 const CONSOLE_API_KEY = `nvg_console_${randomBytes(32).toString("base64url")}`;
 const WEB_TOOL_NAMES = new Set(["web_search", "web_fetch", "web_page_screenshot", "web_page_screenshot_crop", "web_page_links", "web_page_ascii", "web_page_svg", "list_browsers"]);
+// One labeller for failed calls shown in the console (family + caller mistake).
+const toolErrorClassifier = new ToolErrorClassifier({
+  webTools: [...WEB_TOOL_NAMES, "web_fetch_setup"],
+  devtoolsTools: devtoolsToolDefinitions.map((tool) => tool.name)
+});
 let toolCacheTtlMs = 5 * 60 * 1000; // updated from manager.config after boot
 const SCREENSHOT_DOWNLOAD_TTL_MS = 60 * 60 * 1000;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
@@ -116,13 +130,12 @@ const MAX_SCREENSHOT_DOWNLOADS = 200;
 const MAX_TOOL_CACHE_ENTRIES = 200;
 const TOOL_ERROR_LOG_PATH = path.join(process.cwd(), "logs", "tool-errors.log");
 const MAX_TOOL_ERROR_LOG_BYTES = 5 * 1024 * 1024;
-const SENSITIVE_ARG_KEY_RE = /password|passwd|token|secret|api[_-]?key|authorization|bearer|cookie/i;
 const toolResultCache = {
   web_search: new Map(),
   web_fetch: new Map()
 };
 const cacheCounters = { hits: 0, misses: 0 };
-const extractHtmlCache = new Map();
+const extractHtmlCache = new ExtractHtmlCache({ maxEntries: 32 });
 
 const REQUEST_LOG_MAX = 20000;
 const REQUEST_PERIODS = [
@@ -184,11 +197,11 @@ function getRequestStats() {
   for (let i = requestLog.length - 1; i >= 0 && recentErrors.length < 8; i -= 1) {
     const e = requestLog[i];
     if (!e.ok) {
-      recentErrors.push({
+      recentErrors.push(toolErrorClassifier.label({
         minutesAgo: Math.round((now - e.t) / 60000),
         tool: e.tool,
         error: e.err
-      });
+      }));
     }
   }
 
@@ -393,32 +406,7 @@ export function resolveSvgElementLimit(elementLimitArg, fullPage) {
 }
 
 function parseScreenshotViewport(value, fullPage) {
-  if (value === undefined || value === null) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Invalid input: viewport must be an object with width and height");
-  }
-  const hasWidth = Object.prototype.hasOwnProperty.call(value, "width");
-  const hasHeight = Object.prototype.hasOwnProperty.call(value, "height");
-  if (!hasWidth) {
-    throw new Error("Invalid input: viewport.width is required");
-  }
-  const width = Math.floor(Number(value.width));
-  if (!Number.isFinite(width) || width <= 0) {
-    throw new Error("Invalid input: viewport.width must be a positive number");
-  }
-  let height = null;
-  if (hasHeight) {
-    height = Math.floor(Number(value.height));
-    if (!Number.isFinite(height) || height <= 0) {
-      throw new Error("Invalid input: viewport.height must be a positive number");
-    }
-  } else if (fullPage === false) {
-    throw new Error("Invalid input: viewport.height is required when fullPage is false");
-  } else {
-    // fullPage true → height is ignored, default to 1080 for viewport setup
-    height = 1080;
-  }
-  return { width, height };
+  return parseViewportArg(value, fullPage);
 }
 
 function sendJson(res, status, payload, extraHeaders) {
@@ -666,6 +654,82 @@ function getAuthorizedKeyRecord(headers, config, consoleKey = "") {
   const authorizedKey = getAuthorizedMcpKey(headers, config, consoleKey);
   if (!authorizedKey) return null;
   return listMcpApiKeys().find((entry) => entry.secret === authorizedKey) || null;
+}
+
+// A key is "privileged" when its grant is not narrower than everything a
+// console admin could hand out: every tool navigator has and every shareable MCP
+// browser. Only such a key may stand in for a console login (plan 85 fix 1).
+//
+// "Every tool" is the whole catalogue — devtools included even while
+// ENABLE_DEVTOOLS_MCP=0 — not the currently advertised list: measured against
+// the advertised list, switching devtools off turned every web-only key into an
+// admin (plan 90 S4). Only tools the operator removed with DISABLE_TOOLS and the
+// optional web_fetch_setup are left out. An explicit admin flag replaces this
+// derivation in WP3 (ApiKeyService).
+function privilegedToolCatalogue() {
+  const disabled = getDisabledToolsSet();
+  return [...WEB_TOOL_NAMES, ...devtoolsToolDefinitions.map((tool) => tool.name)]
+    .filter((name) => name !== "web_fetch_setup" && !disabled.has(String(name).toLowerCase()));
+}
+
+function isPrivilegedApiKey(presented) {
+  const record = listMcpApiKeys().find((entry) => entry.secret === presented);
+  if (!record) return false;
+  const tools = parseAllowedTools(record.allowed_tools);
+  if (tools !== null) {
+    const granted = new Set(tools);
+    if (!privilegedToolCatalogue().every((tool) => granted.has(tool))) return false;
+  }
+  const browsers = parseAllowedBrowsers(record.allowed_mcp_browsers);
+  if (browsers !== null) {
+    const granted = new Set(browsers.map((name) => String(name).trim().toLowerCase()));
+    let shareable = [];
+    try { shareable = listShareableBrowserNames(manager); } catch {}
+    if (!shareable.every((name) => granted.has(String(name).trim().toLowerCase()))) return false;
+  }
+  return true;
+}
+
+const consoleAccess = new ConsoleAccessPolicy({ consoleKey: CONSOLE_API_KEY, isPrivilegedKey: isPrivilegedApiKey });
+const httpRequestGuard = new HttpRequestGuard({
+  getApiHost: () => manager?.config?.mcpApiHost || process.env.MCP_API_HOST || "",
+  isAllowedCorsOrigin: (origin) => isAllowedMcpCorsOrigin(origin)
+});
+
+/**
+ * Requests that need the console admin verdict (ConsoleAccessPolicy.authorizeAdmin):
+ * open in the documented open mode, a signed-in console when CONSOLE_PASSWORD is
+ * set, a full-access API key otherwise.
+ *
+ *   - state-changing console/ops requests (plan 85); /debug/* mutates even on GET;
+ *     login, logout and the console's MCP proxy (which applies the presented
+ *     key's own limits) are excluded;
+ *   - reads of operator data and the tool-shaped test endpoints (plan 90 S1):
+ *     /stats* exposes every tab's URL (the user's relay browser too) and other
+ *     keys' call arguments, /console/logs the server log, /console/api/* tabs and
+ *     hints, and /extract, /search, /screenshot run tools. Without this they were
+ *     anonymous whenever no console password was set, even with
+ *     MCP_ALLOW_UNAUTHENTICATED=0.
+ */
+const ADMIN_READ_PATHS = ["/stats", "/console/logs", "/console/api/tabs", "/console/api/hints", "/extract", "/search", "/screenshot"];
+
+function requiresConsoleAdmin(method, pathname) {
+  if (pathname.startsWith("/debug/")) return true;
+  if (ADMIN_READ_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`))) return true;
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+  if (pathname === "/console/login" || pathname === "/console/logout" || pathname === "/console/mcp") return false;
+  return pathname.startsWith("/console/") || pathname.startsWith("/engines/reset");
+}
+
+/** The HTTP test endpoints run the same tools as MCP; DISABLE_TOOLS applies to them too. */
+const HTTP_TOOL_ROUTES = { "/search": "web_search", "/extract": "web_fetch", "/screenshot": "web_page_screenshot" };
+
+/** Admin gate for /console/api-keys, /console/config, /console/mcp-client-key. */
+function requireConsoleAdmin(req, res, config) {
+  const verdict = consoleAccess.authorizeAdmin(req, config);
+  if (verdict.ok) return true;
+  sendJson(res, verdict.status, { ok: false, error: verdict.error });
+  return false;
 }
 
 function getAllowedToolsForRequest(headers, config, consoleKey = "") {
@@ -1114,7 +1178,7 @@ async function reconcileExternalBrowsersConfig(manager, envPath) {
       delete process.env[key];
       removedKeys.push(key);
       if (entry.applies === "hot") {
-        const resetTarget = Object.hasOwn(entry, "resetValue") ? entry.resetValue : entry.fallback;
+        const resetTarget = unsetValueFor(entry);
         hotApplyConfig(manager.config, key, resetTarget);
         hotApplied.push(`${key}→removed`);
       } else {
@@ -1133,7 +1197,8 @@ async function reconcileExternalBrowsersConfig(manager, envPath) {
     envFileState.externalBrowsersError = null;
   } else {
     // no browsers in file, maybe deleted - reconcile with fallback?
-    const defaultBrowsers = CONFIG_SCHEMA.find((e) => e.key === "BROWSERS")?.fallback;
+    // What startup uses when BROWSERS is unset — not the schema's example (plan 90 S3).
+    const defaultBrowsers = unsetValueFor(CONFIG_SCHEMA.find((e) => e.key === "BROWSERS"));
     if (defaultBrowsers !== undefined) {
       const res = applyBrowsersConfig(manager, defaultBrowsers);
       envFileState.externalBrowsersApplied = res.forgottenRelayBrowsers;
@@ -1240,7 +1305,9 @@ async function collectRemovedModelWarnings(manager, previousModelIds) {
 }
 
 async function applyConfigUpdates(manager, body) {
-  const updates = body?.updates && typeof body.updates === "object" ? body.updates : null;
+  // GET /console/config masks secrets; a mask posted back unchanged means
+  // "keep the current value", never "store ********".
+  const updates = body?.updates && typeof body.updates === "object" ? dropMaskedSecretUpdates(body.updates) : null;
   const resets = Array.isArray(body?.reset) ? body.reset.map((key) => String(key).toUpperCase()) : [];
   const revert = body?.revert === true;
   const envPath = getEnvFilePath();
@@ -1402,7 +1469,7 @@ async function applyConfigUpdates(manager, body) {
       // resetValue (plan 60 S7): "reset" means unset — apply what startup would
       // compute for a .env without this key, which may differ from the static
       // fallback (SEARCH_ENABLED_ENGINES derives from defaults + API keys).
-      const resetTarget = Object.hasOwn(entry, "resetValue") ? entry.resetValue : entry.fallback;
+      const resetTarget = unsetValueFor(entry);
       const browsersResult = key === "BROWSERS" ? applyBrowsersConfig(manager, resetTarget) : null;
       if (browsersResult) {
         payload.forgottenRelayBrowsers.push(...browsersResult.forgottenRelayBrowsers);
@@ -1495,7 +1562,7 @@ async function handleConsoleLogs(manager, url) {
   } catch {
     // no log file yet
   }
-  return { ok: true, n, entries: lines.slice(-n).reverse() };
+  return { ok: true, n, entries: lines.slice(-n).reverse().map((entry) => toolErrorClassifier.label(entry)) };
 }
 
 let hintWriteQueue = Promise.resolve();
@@ -1691,25 +1758,9 @@ function truncateStr(s, max = 80) {
   return s.slice(0, max) + "...";
 }
 
-export function redactArgs(args = {}) {
-  const out = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (SENSITIVE_ARG_KEY_RE.test(key)) {
-      out[key] = "[REDACTED]";
-    } else if (key === "text" && typeof value === "string") {
-      out[key] = `<${value.length} chars>`;
-    } else if (key === "script" && typeof value === "string") {
-      out[key] = `<${value.length} chars>`;
-    } else if (key === "hint" && value && typeof value === "object" && !Array.isArray(value)) {
-      out[key] = typeof value.script === "string"
-        ? { ...value, script: `<${value.script.length} chars>` }
-        : value;
-    } else {
-      out[key] = typeof value === "string" && value.length > 200 ? `${value.slice(0, 200)}...` : value;
-    }
-  }
-  return out;
-}
+// redactArgs lives in secret-redaction.js (shared with the mcp_calls activity
+// table); re-exported here for existing importers.
+export { redactArgs };
 
 async function appendToolErrorLog(filePath, line, maxBytes) {
   try {
@@ -2385,6 +2436,12 @@ function parseHttpExtractTargetsUnchecked(searchParams) {
 }
 
 async function readJsonBody(req) {
+  const raw = (await readRawBody(req)).trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+async function readRawBody(req) {
   const chunks = [];
   let totalBytes = 0;
   for await (const chunk of req) {
@@ -2397,11 +2454,7 @@ async function readJsonBody(req) {
     }
     chunks.push(buffer);
   }
-
-  if (!chunks.length) return {};
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
-  if (!raw) return {};
-  return JSON.parse(raw);
+  return chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
 }
 
 async function readFormBody(req, maxBytes = 16 * 1024) {
@@ -2563,7 +2616,7 @@ function getToolsListResponse(allowedTools = null) {
             },
             script: {
               type: "string",
-              description: "Per-call extraction script: the BODY of an async function, run server-side in a Node vm sandbox (not in the page) with a Puppeteer `page` already navigated to the URL. Read the DOM with `await page.evaluate(() => ...)`; `document` is only available inside evaluate. Must `return { text }` (string; optional title, links: [{ href, text }], tables, warnings: string[]) or a plain string. Example: `const text = await page.evaluate(() => document.querySelector('main').innerText); return { text };`. Single URL only, never persisted, never cached; wins over stored hints."
+              description: "Per-call extraction script: the BODY of an async function, run server-side in an isolated sandbox (not in the page) with a `page` proxy already navigated to the URL. `page` exposes a whitelist of Puppeteer-style methods (url, title, content, goto, reload, waitForSelector, waitForFunction, evaluate, $eval, $$eval, click, type, focus, hover, select, keyboard.*, mouse.*); values cross as JSON and there are no element handles (use $eval/evaluate). Read the DOM with `await page.evaluate(() => ...)`; `document` is only available inside evaluate. Must `return { text }` (string; optional title, links: [{ href, text }], tables, warnings: string[]) or a plain string. Example: `const text = await page.evaluate(() => document.querySelector('main').innerText); return { text };`. Single URL only, never persisted, never cached; wins over stored hints."
             },
             scriptOptions: {
               type: "object",
@@ -2666,12 +2719,7 @@ function getToolsListResponse(allowedTools = null) {
             },
             output: {
               type: "string",
-              enum: (() => {
-                const options = ["base64"];
-                if (manager?.config?.screenshotPathPrefix) options.push("file");
-                if (manager?.config?.enableScreenshotDownloadLink) options.push("url");
-                return options;
-              })(),
+              enum: availableOutputModes(manager?.config, "base64"),
               default: "base64",
               description: "How to return the screenshot: 'base64' (inline data), 'file' (save to disk, returns path), 'url' (returns download URL). Available options depend on server configuration."
             }
@@ -2786,9 +2834,9 @@ function getToolsListResponse(allowedTools = null) {
             hybrid: { type: "boolean", default: false, description: "When true, SVG includes <foreignObject> with inlined HTML for 100% visual fidelity (hybrid: foreignObject visual + rect data-* geometry). Use for pixel-perfect replication of http://10.69.1.164:1994/." },
             output: {
               type: "string",
-              enum: ["inline", "file", "url"],
+              enum: availableOutputModes(manager?.config, "inline"),
               default: "inline",
-              description: "inline=markdown ```svg block, file=save to screenshots/*.svg, url=download URL"
+              description: "inline=markdown ```svg block, file=save to screenshots/*.svg (needs ENABLE_SCREENSHOT_PATH), url=download URL (needs ENABLE_SCREENSHOT_DOWNLOAD_LINK). Available options depend on server configuration."
             }
           },
           additionalProperties: false
@@ -2854,13 +2902,30 @@ async function handleToolCall(name, args = {}, allowedTools = null, allowedMcpBr
     if (allowedTools && !allowedTools.has(name)) {
       throw new Error(`Tool "${name}" is not permitted for this API key`);
     }
+    const t0 = Date.now();
     const result = await handleToolCallInner(name, args, allowedMcpBrowsers);
+    if (result?.isError) {
+      // A tool can fail by *returning* an error result (web_search when every
+      // engine failed) instead of throwing. It is still a failed call: count it
+      // as one and write it to the tool error log (plan 90 S12 — such calls
+      // were recorded as successes and never reached logs/tool-errors.log).
+      const message = toolResultErrorText(result);
+      recordActivityRequest(name, false, message);
+      logToolError({ tool: name, args, error: new Error(message), ms: Date.now() - t0, transport: "result" });
+      return result;
+    }
     recordActivityRequest(name, true);
     return result;
   } catch (error) {
     recordActivityRequest(name, false, error?.message || String(error));
     throw error;
   }
+}
+
+/** The human-readable text of an `isError` tool result (first text item). */
+function toolResultErrorText(result) {
+  const text = (result?.content || []).find((item) => item?.type === "text")?.text || "";
+  return String(text || "tool returned an error result").slice(0, 2000);
 }
 
 async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
@@ -3131,10 +3196,7 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
     const viewport = parseScreenshotViewport(args.viewport, fullPage);
     const crop = isCrop ? parseCropArgs(assertKnownCropKeys(args)) : null;
 
-    const allowedOutputModes = ["base64"];
-    if (manager?.config?.screenshotPathPrefix) allowedOutputModes.push("file");
-    if (manager?.config?.enableScreenshotDownloadLink) allowedOutputModes.push("url");
-    const outputMode = allowedOutputModes.includes(args.output) ? args.output : "base64";
+    const { mode: outputMode } = resolveOutputMode(args.output, manager?.config, "base64");
 
     const screenshotCtx = {
       format,
@@ -3572,30 +3634,11 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
     const includeSelector = args.includeSelector !== false;
     const includeXpath = args.includeXpath !== false;
     const hybrid = args.hybrid === true;
-    const output = ["inline", "file", "url"].includes(args.output) ? args.output : "inline";
+    const { mode: output, note: outputNote } = resolveOutputMode(args.output, manager?.config, "inline");
     const hasTargetId = typeof args.targetId === "string" && args.targetId.trim().length > 0;
 
-    // Viewport handling — independent, mirrors screenshot contract
-    let viewportOverride = null;
-    if (args.viewport !== undefined && args.viewport !== null) {
-      const vp = args.viewport;
-      if (!vp || typeof vp !== "object" || Array.isArray(vp)) throw new Error("Invalid input: viewport must be an object with width and height");
-      const hasWidth = Object.prototype.hasOwnProperty.call(vp, "width");
-      const hasHeight = Object.prototype.hasOwnProperty.call(vp, "height");
-      if (!hasWidth) throw new Error("Invalid input: viewport.width is required");
-      const w = Math.floor(Number(vp.width));
-      if (!Number.isFinite(w) || w <= 0) throw new Error("Invalid input: viewport.width must be a positive number");
-      let h;
-      if (hasHeight) {
-        h = Math.floor(Number(vp.height));
-        if (!Number.isFinite(h) || h <= 0) throw new Error("Invalid input: viewport.height must be a positive number");
-      } else if (!fullPage) {
-        throw new Error("Invalid input: viewport.height is required when fullPage is false");
-      } else {
-        h = 1080;
-      }
-      viewportOverride = { width: w, height: h };
-    }
+    // Viewport handling — the same parser (and bounds) as web_page_screenshot
+    const viewportOverride = parseViewportArg(args.viewport, fullPage);
 
     const managerSvg = await getBrowserManager();
     mark = timer.step("prepare_execution", mark);
@@ -3603,14 +3646,8 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
     if (hasTargetId) {
       const targetId = String(args.targetId).trim();
       const state = await getTargetState(targetId, { allowedMcpBrowsers });
-      let prevViewport = null;
-      let didOverride = false;
-      if (viewportOverride) {
-        try { prevViewport = state.page.viewport(); } catch {}
-        if (!prevViewport) prevViewport = { width: 1920, height: 1080 };
-        await state.page.setViewport(viewportOverride);
-        didOverride = true;
-      }
+      // Undone exactly — a user tab with no emulation goes back to none (plan 90 B4).
+      const appliedViewport = viewportOverride ? await ViewportOverride.apply(state.page, viewportOverride) : null;
       let svgResult;
       try {
         const cap = await capturePageAsSvg(state.page, { elementLimit, fullPage, includeSelector, includeXpath, hybrid });
@@ -3620,8 +3657,8 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
 
         svgResult.targetId = targetId;
       } finally {
-        if (didOverride && prevViewport) {
-          try { await state.page.setViewport(prevViewport); } catch {}
+        if (appliedViewport) {
+          try { await appliedViewport.restore(); } catch {}
         }
       }
       mark = timer.step("capture_svg", mark);
@@ -3629,14 +3666,12 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
       if (output === "file" || output === "url") {
         const stored = await storeSvgDownload(svgResult.svg, managerSvg.config, { enableDownload: output === "url" });
         if (stored) {
-          svgResult.filePath = stored.filePath;
+          // Like web_page_screenshot: a host-visible path only in file mode.
+          if (output === "file") svgResult.filePath = resolveDisplayPath(stored.filePath, managerSvg.config.screenshotPathPrefix);
           svgResult.bytes = stored.bytes;
           if (stored.downloadUrl) {
             svgResult.downloadUrl = stored.downloadUrl;
             svgResult.downloadId = stored.downloadId;
-          }
-          if (output === "file" || output === "url") {
-            // keep svg inline for file/url too? Return metadata + file path
           }
         }
       }
@@ -3645,9 +3680,10 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
         `### ${svgResult.title || "Page"} — SVG Render (faithful)`,
         "",
         "```svg",
-        output === "inline" ? svgResult.svg : `<!-- SVG saved to ${svgResult.filePath || "file"} — ${svgResult.stats.bytes} bytes -->`,
+        output === "inline" ? svgResult.svg : `<!-- SVG saved to ${svgResult.filePath || svgResult.downloadUrl || "file"} — ${svgResult.stats.bytes} bytes -->`,
         "```",
-        ...(output !== "inline" && svgResult.filePath ? ["", `SVG saved: \`${svgResult.filePath}\`${svgResult.downloadUrl ? ` — download: ${svgResult.downloadUrl}` : ""}`] : []),
+        ...(output !== "inline" && (svgResult.filePath || svgResult.downloadUrl) ? ["", `SVG saved: ${svgResult.filePath ? `\`${svgResult.filePath}\`` : ""}${svgResult.downloadUrl ? `${svgResult.filePath ? " — " : ""}download: ${svgResult.downloadUrl}` : ""}`] : []),
+        ...(outputNote ? ["", `Note: ${outputNote}`] : []),
         "",
         `- Page: ${svgResult.title} (${svgResult.url})${hasTargetId ? ` [target ${targetId}]` : ""}`,
         `- Canvas: ${svgResult.stats.width}×${svgResult.stats.height} ${svgResult.stats.fullPage ? "(full page)" : "(viewport)"} · mode: render (filled rects, rx for rounded)`,
@@ -3691,7 +3727,7 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
           if (output === "file" || output === "url") {
             const stored = await storeSvgDownload(result.svg, managerSvg.config, { enableDownload: output === "url" });
             if (stored) {
-              result.filePath = stored.filePath;
+              if (output === "file") result.filePath = resolveDisplayPath(stored.filePath, managerSvg.config.screenshotPathPrefix);
               result.bytes = stored.bytes;
               if (stored.downloadUrl) {
                 result.downloadUrl = stored.downloadUrl;
@@ -3731,6 +3767,7 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
     const linesOut = [];
     const successCount = svgBatch.filter((e) => e.ok).length;
     linesOut.push(`Processed ${svgBatch.length} page(s); ${successCount} succeeded.`);
+    if (outputNote) linesOut.push(`Note: ${outputNote}`);
     for (let i = 0; i < svgBatch.length; i++) {
       const entry = svgBatch[i];
       const title = entry.title || entry.url || `Page ${i + 1}`;
@@ -3744,7 +3781,8 @@ async function handleToolCallInner(name, args = {}, allowedMcpBrowsers = null) {
       }
       linesOut.push(`- Canvas: ${entry.stats.width}×${entry.stats.height} ${entry.stats.fullPage ? "(full page)" : "(viewport)"}`);
       linesOut.push(`- Elements: ${entry.stats.elementCount} found, ${entry.stats.filteredCount} in SVG · ${entry.stats.bytes} bytes`);
-      if (entry.filePath) linesOut.push(`- File: \`${entry.filePath}\`${entry.downloadUrl ? ` — download: ${entry.downloadUrl}` : ""}`);
+      if (entry.filePath) linesOut.push(`- File: \`${entry.filePath}\``);
+      if (entry.downloadUrl) linesOut.push(`- Download: ${entry.downloadUrl}`);
       if (output === "inline") {
         linesOut.push("", "```svg", entry.svg, "```");
       } else {
@@ -3999,6 +4037,32 @@ async function handleStatelessMcpPost(body, allowedTools = null, allowedMcpBrows
   };
 }
 
+// One stateless JSON-RPC exchange — a single message or a batch (plan 85
+// fix 8). Shared by POST /mcp (no live session) and POST /console/mcp so both
+// apply the caller's key restrictions and log/record each tools/call once.
+async function answerStatelessMcp(body, { allowedTools = null, allowedMcpBrowsers = null, ip = null, keyInfo = { id: null, name: null, preview: null } } = {}) {
+  return mcpCallContext.run({ ip, keyInfo }, () => dispatchJsonRpc(body, async (message) => {
+    const isToolCall = message.method === "tools/call";
+    const reqSum = isToolCall ? mcpRequestSummary(message) : "";
+    if (reqSum) console.error(`📡  ${reqSum}`);
+    const t0 = Date.now();
+    const response = await handleStatelessMcpPost(message, allowedTools, allowedMcpBrowsers);
+    if (isToolCall && response) {
+      const ms = Date.now() - t0;
+      const resSum = mcpResponseSummary(response);
+      console.error(`📨  ${ms}ms${resSum ? " · " + resSum : ""}`);
+      try {
+        const rawText = response?.result?.content?.[0]?.text ?? "";
+        const preview = String(rawText || JSON.stringify(response?.result || "")).slice(0, 8000);
+        const ok = !response?.result?.isError && !response?.error;
+        const error = ok ? "" : String(rawText || response?.error?.message || "error").slice(0, 500);
+        recordMcpCall({ tool: message?.params?.name || "unknown", args: message?.params?.arguments || {}, responsePreview: preview, ip, apiKeyId: keyInfo.id, apiKeyName: keyInfo.name, apiKeyPreview: keyInfo.preview, durationMs: ms, ok, error, source: "mcp" });
+      } catch {}
+    }
+    return response;
+  }));
+}
+
 // K2: a persistent MCP session's permissions resolve live from the DB on every
 // request, never captured at initialize. set_tools / set_mcp_browsers / revoke
 // therefore take effect on established sessions immediately. A revoked or
@@ -4123,7 +4187,28 @@ async function maybeStartHttpServer(managerOverride) {
       const method = req.method || "GET";
       const url = new URL(req.url || "/", "http://localhost");
 
+      // Before any route: refuse DNS-rebound hosts and cross-site state
+      // changes (plan 90 S2) — the default open mode must not be drivable by
+      // whatever web page the operator happens to have open.
+      const guardVerdict = httpRequestGuard.check(req, url, method);
+      if (guardVerdict) {
+        logEvent("http.request", { method, path: url.pathname, refused: guardVerdict.status });
+        sendJson(res, guardVerdict.status, { ok: false, error: guardVerdict.error });
+        return;
+      }
+
       if (await handleConsoleAuthGate(req, res, method, url)) return;
+      // Plan 85 follow-up: every state-changing console/ops endpoint (relay
+      // forget/remove, hints, VNC, cache, engine resets, /debug/*) gets the
+      // same admin verdict as keys/config. With a console password the gate
+      // above already required login; this closes the no-password +
+      // MCP_ALLOW_UNAUTHENTICATED=0 case and is a no-op when MCP is open.
+      if (requiresConsoleAdmin(method, url.pathname) && !requireConsoleAdmin(req, res, manager.config)) return;
+      const httpTool = HTTP_TOOL_ROUTES[url.pathname];
+      if (httpTool && isToolDisabled(httpTool)) {
+        sendJson(res, 403, { ok: false, error: `${httpTool} is disabled on this server (DISABLE_TOOLS)` });
+        return;
+      }
 
         if (manager.config.enableHttpMcp && url.pathname === "/mcp") {
           setCorsHeaders(req, res);
@@ -4148,11 +4233,14 @@ async function maybeStartHttpServer(managerOverride) {
         const sessionOwner = getMcpApiKey(req.headers);
 
         if (method === "POST") {
-          const body = await readJsonBody(req);
-          const reqSum = mcpRequestSummary(body);
+          // Malformed JSON / non-request bodies get a JSON-RPC error, not a 500.
+          const parsedBody = parseJsonRpcText(await readRawBody(req));
+          if (!parsedBody.ok) {
+            sendJson(res, 400, parsedBody.response);
+            return;
+          }
+          const body = parsedBody.body;
 
-          const isToolCall = body?.method === "tools/call";
-          const t0 = Date.now();
           const allowedTools = getAllowedToolsForRequest(req.headers, manager.config, CONSOLE_API_KEY);
           const allowedMcpBrowsers = getAllowedMcpBrowsersForRequest(req.headers, manager.config, CONSOLE_API_KEY);
 
@@ -4209,34 +4297,16 @@ async function maybeStartHttpServer(managerOverride) {
           // session id still lands here — the request is authenticated and
           // touches no other session, and clients that never re-initialize
           // keep working.
-          if (reqSum && isToolCall) {
-            console.error(`📡  ${reqSum}`);
-          }
-          const ip = getClientIp(req);
-          const keyInfo = getMcpCallKeyInfo(req.headers);
-          const response = await mcpCallContext.run({ ip, keyInfo }, () => handleStatelessMcpPost(body, allowedTools, allowedMcpBrowsers));
-          const ms = Date.now() - t0;
-
+          const response = await answerStatelessMcp(body, {
+            allowedTools,
+            allowedMcpBrowsers,
+            ip: getClientIp(req),
+            keyInfo: getMcpCallKeyInfo(req.headers)
+          });
           if (response === null) {
             res.writeHead(204);
             res.end();
             return;
-          }
-
-          const resSum = mcpResponseSummary(response);
-          if (isToolCall && reqSum) {
-            console.error(`📨  ${ms}ms${resSum ? " · " + resSum : ""}`);
-          }
-          if (isToolCall) {
-            try {
-              const tool = body?.params?.name || "unknown";
-              const args = body?.params?.arguments || {};
-              const rawText = response?.result?.content?.[0]?.text ?? "";
-              const preview = String(rawText || JSON.stringify(response?.result || "")).slice(0, 8000);
-              const ok = !response?.result?.isError;
-              const error = ok ? "" : String(rawText || "error").slice(0, 500);
-              recordMcpCall({ tool, args, responsePreview: preview, ip, apiKeyId: keyInfo.id, apiKeyName: keyInfo.name, apiKeyPreview: keyInfo.preview, durationMs: ms, ok, error, source: "mcp" });
-            } catch {}
           }
           sendJson(res, 200, response);
           return;
@@ -4282,7 +4352,10 @@ async function maybeStartHttpServer(managerOverride) {
         return;
       }
 
+      // POST /extract carries a candidate hint in its body (the console's hint
+      // test pane: a script body does not fit in a URL).
       if (method !== "GET" &&
+           !(method === "POST" && url.pathname === "/extract") &&
            !(url.pathname === "/" || url.pathname.startsWith("/console/") || url.pathname === "/console" || url.pathname === "/ui" || url.pathname === "/dashboard")) {
         sendJson(res, 405, { ok: false, error: "Method not allowed" });
         return;
@@ -4302,10 +4375,10 @@ async function maybeStartHttpServer(managerOverride) {
             lastError: vncManager.lastError
           }
         };
-        // /health is public (extension probe, liveness). Relay cdpUrls embed
-        // navigator's internal gateway key — only a logged-in console sees it.
-        const consolePassword = getConsolePassword();
-        const healthOut = consolePassword && !checkConsoleAuth(req, consolePassword).ok ? redactUrlKeys(health) : health;
+        // /health is public (extension probe, liveness). projectStatus hides
+        // gateway keys in relay URLs from untrusted callers and pending pairing
+        // PINs from anyone who may not manage the console (plan 90 R1).
+        const healthOut = consoleAccess.projectStatus(req, manager.config, health);
         logEvent("http.request", { method, path: url.pathname });
         logEvent("http.response", { method, path: url.pathname, result: healthOut });
         sendJson(res, 200, healthOut);
@@ -4365,9 +4438,10 @@ async function maybeStartHttpServer(managerOverride) {
           postProcessorModels: getPostProcessorModels(manager.config),
           activity: getRecentActivity({ sinceId: 0, limit: 20, includePageOps: true })
         };
+        const statsOut = consoleAccess.projectStatus(req, manager.config, stats);
         logEvent("http.request", { method, path: url.pathname });
-        logEvent("http.response", { method, path: url.pathname, result: stats });
-        sendJson(res, 200, stats);
+        logEvent("http.response", { method, path: url.pathname, result: statsOut });
+        sendJson(res, 200, statsOut);
         return;
       }
 
@@ -4466,6 +4540,7 @@ async function maybeStartHttpServer(managerOverride) {
           sendJson(res, 404, { ok: false, error: "Web console not available" });
           return;
         }
+        if (!requireConsoleAdmin(req, res, manager.config)) return;
         if (method === "GET") {
           sendJson(res, 200, await getConsoleApiKeysPayload(manager));
           return;
@@ -4496,29 +4571,23 @@ async function maybeStartHttpServer(managerOverride) {
           sendMcpUnauthorized(res);
           return;
         }
-        const body = await readJsonBody(req);
-        const t0 = Date.now();
-        const isToolCall = body?.method === "tools/call";
-        const ip = getClientIp(req);
-        const keyInfo = getMcpCallKeyInfo(req.headers);
-        const response = await mcpCallContext.run({ ip, keyInfo }, () => handleStatelessMcpPost(body));
+        const parsedBody = parseJsonRpcText(await readRawBody(req));
+        if (!parsedBody.ok) {
+          sendJson(res, 400, parsedBody.response);
+          return;
+        }
+        // The presented key's own tool / MCP-browser restrictions apply here
+        // exactly as on /mcp — the console proxy is not a privilege bypass.
+        const response = await answerStatelessMcp(parsedBody.body, {
+          allowedTools: getAllowedToolsForRequest(req.headers, manager.config, CONSOLE_API_KEY),
+          allowedMcpBrowsers: getAllowedMcpBrowsersForRequest(req.headers, manager.config, CONSOLE_API_KEY),
+          ip: getClientIp(req),
+          keyInfo: getMcpCallKeyInfo(req.headers)
+        });
         if (response === null) {
           res.writeHead(204);
           res.end();
           return;
-        }
-        if (isToolCall) {
-          try {
-            const tool = body?.params?.name || "unknown";
-            const args = body?.params?.arguments || {};
-            const ip = getClientIp(req);
-            const keyInfo = getMcpCallKeyInfo(req.headers);
-            const rawText = response?.result?.content?.[0]?.text ?? "";
-            const preview = String(rawText || JSON.stringify(response?.result || "")).slice(0, 8000);
-            const ok = !response?.result?.isError;
-            const error = ok ? "" : String(rawText || "error").slice(0, 500);
-            recordMcpCall({ tool, args, responsePreview: preview, ip, apiKeyId: keyInfo.id, apiKeyName: keyInfo.name, apiKeyPreview: keyInfo.preview, durationMs: Date.now() - t0, ok, error, source: "mcp" });
-          } catch {}
         }
         sendJson(res, 200, response);
         return;
@@ -4533,6 +4602,7 @@ async function maybeStartHttpServer(managerOverride) {
           sendJson(res, 405, { ok: false, error: "Method not allowed" });
           return;
         }
+        if (!requireConsoleAdmin(req, res, manager.config)) return;
         const record = ensureConsoleToolsApiKey();
         syncMcpApiKeys(manager);
         sendJson(res, 200, { ok: true, name: record.name, preview: maskApiKey(record.secret), key: record.secret });
@@ -4544,6 +4614,7 @@ async function maybeStartHttpServer(managerOverride) {
           sendJson(res, 404, { ok: false, error: "Web console not available" });
           return;
         }
+        if (!requireConsoleAdmin(req, res, manager.config)) return;
         if (method === "GET") {
           const envPath = getEnvFilePath();
           if (await checkEnvFileChanged(envPath)) {
@@ -4558,7 +4629,9 @@ async function maybeStartHttpServer(managerOverride) {
               console.error(`[config] plan60 H6 external .env reconcile failed (retrying on next poll): ${envFileState.externalReconcileError}`);
             }
           }
-          const payload = await getConsoleConfigPayload(manager);
+          // Never return secret values (MCP keys, engine API keys) — the
+          // console only needs to know a key is set.
+          const payload = maskConsoleConfigPayload(await getConsoleConfigPayload(manager));
           logEvent("http.request", { method, path: url.pathname });
           sendJson(res, 200, payload);
           return;
@@ -4910,10 +4983,18 @@ async function maybeStartHttpServer(managerOverride) {
 
         const maxChars = parseMaxChars(url.searchParams.get("maxChars"), DEFAULT_MAX_CHARS);
         let hintOverride = null;
+        // The candidate hint comes in a POST body ({ hint }) from the console's
+        // test pane — a script body does not fit a URL — or, for quick manual
+        // tests, as URL-encoded JSON in ?hint=.
+        let bodyHint;
+        if (method === "POST") {
+          const body = await readJsonBody(req).catch(() => null);
+          if (body && typeof body.hint === "object" && body.hint) bodyHint = body.hint;
+        }
         const hintParam = url.searchParams.get("hint");
-        if (hintParam) {
-          let candidate;
-          try {
+        if (bodyHint || hintParam) {
+          let candidate = bodyHint;
+          if (!candidate) try {
             candidate = JSON.parse(hintParam);
           } catch {
             recordActivityRequest("http:/extract", false, "invalid hint param (bad JSON)");
@@ -4976,7 +5057,7 @@ async function maybeStartHttpServer(managerOverride) {
               }
             } catch (navErr) {
               const navMsg = String(navErr?.message || navErr);
-              if (/closed due to inactivity|Unknown targetId|timed out/i.test(navMsg)) {
+              if (/closed due to inactivity|Unknown targetId|Could not attach to targetId|TARGET_ADOPTION_FAILED|timed out/i.test(navMsg)) {
                 res.setHeader("X-Target-Stale", "1");
                 payload = await runWithHangGuard("http:/extract", () =>
                   openTargetsParallel(targetUrls, manager.config.openPageMaxParallel, false, manager.config.debug, {
@@ -4990,16 +5071,11 @@ async function maybeStartHttpServer(managerOverride) {
             }
             res.setHeader("X-Cache", "off");
           } else {
-          const cachedByUrl = new Map();
+          let cachedByUrl = new Map();
           let shouldCapture = false;
           if (cacheMode === "use" || cacheMode === "refresh") {
             shouldCapture = true;
-            if (cacheMode === "use") {
-              for (const u of targetUrls) {
-                const hit = extractHtmlCache.get(u);
-                if (hit) cachedByUrl.set(u, hit);
-              }
-            }
+            if (cacheMode === "use") cachedByUrl = extractHtmlCache.lookup(targetUrls);
           } else if (cacheMode === "clear") {
             for (const u of targetUrls) extractHtmlCache.delete(u);
           }
@@ -5013,21 +5089,7 @@ async function maybeStartHttpServer(managerOverride) {
           );
           if (shouldCapture) {
             const entries = payload.entries ?? payload.results ?? (payload.ok ? [payload] : []);
-            for (const entry of entries) {
-              if (entry.ok && entry.html && !cachedByUrl.has(entry.url)) {
-                if (extractHtmlCache.size >= 32) {
-                  const oldest = extractHtmlCache.keys().next().value;
-                  extractHtmlCache.delete(oldest);
-                }
-                extractHtmlCache.set(entry.url, entry.html);
-                const requested = targetUrls.find((u) => u === entry.url);
-                if (!requested) {
-                  targetUrls.forEach((u) => {
-                    if (!extractHtmlCache.has(u)) extractHtmlCache.set(u, entry.html);
-                  });
-                }
-              }
-            }
+            extractHtmlCache.remember(targetUrls, entries, cachedByUrl);
           }
           res.setHeader("X-Cache", cacheMode === "use" && cachedByUrl.size > 0 ? "hit" : cacheMode === "use" ? "miss" : cacheMode === "refresh" ? "refresh" : "off");
           }
@@ -5198,6 +5260,14 @@ async function maybeStartHttpServer(managerOverride) {
         path: req.url || "",
         error: String(error?.message || error)
       });
+      // A route that already started its response (SSE stream, file download)
+      // cannot get a JSON error on top: writing again throws inside this async
+      // handler, becomes an unhandled rejection, and with hang-restart on takes
+      // the whole server down (plan 90 S12). End the connection instead.
+      if (res.headersSent || res.writableEnded) {
+        try { res.destroy(error); } catch {}
+        return;
+      }
       sendJson(res, Number(error?.statusCode) || 500, { ok: false, error: String(error?.message || error) });
     }
   });
@@ -5218,19 +5288,12 @@ async function maybeStartHttpServer(managerOverride) {
       port: manager.config.mcpApiPort,
       configuredBrowsers: manager.config.browsers,
       navigatorGatewayKey: CONSOLE_API_KEY,
-      gatewayAuth: (req, url) => {
-        try {
-          const queryKey = String(url.searchParams.get("key") || "").trim();
-          const headerKey = getMcpApiKey(req.headers);
-          const presented = queryKey || headerKey;
-          if (!isTrustedApiKey(presented, manager.config, CONSOLE_API_KEY)) {
-            return { status: 401, error: "Invalid API key" };
-          }
-          return null;
-        } catch {
-          return { status: 401, error: "CDP requires an API key (?key= or Authorization header)" };
-        }
-      }
+      // Same raw-CDP policy as /cdp/<name> (cdp-share.js authorizeRelayGateway):
+      // navigator's own key, or an API key granted the browser while
+      // ENABLE_CDP_SHARING is on; accepted external clients are re-checked.
+      gatewayAuth: (req, url, browserName) =>
+        import("./cdp-share.js").then(({ authorizeRelayGateway }) =>
+          authorizeRelayGateway({ req, url, browserName, manager, internalKey: CONSOLE_API_KEY }))
     });
   }
 
@@ -5290,6 +5353,8 @@ async function maybeStartHttpServer(managerOverride) {
 
 logEvent("booting", { pid: process.pid });
 const manager = await getBrowserManager();
+// stdio may be enabled only in .env (applied by loadConfig): route logs before anything else is printed.
+if (manager.config.enableStdioMcp) routeConsoleToStderr();
 logEvent("boot.start", { pid: process.pid });
 toolCacheTtlMs = manager.config.toolCacheTtlMs || 5 * 60 * 1000;
 logBootConfig(manager.config);
@@ -5438,6 +5503,7 @@ manager.prelaunchIfConfigured().then(
 await maybeStartHttpServer(manager);
 
 if (manager.config.enableStdioMcp) {
+  routeConsoleToStderr();
   const stdioServer = createMcpServer();
   const transport = new StdioServerTransport();
   await stdioServer.connect(transport);

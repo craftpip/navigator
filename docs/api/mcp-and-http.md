@@ -47,6 +47,7 @@ See [Browser Runtime](../architecture/browser-runtime.md) for target lifetime an
 | `/stats/activity-trend` | GET | Bucketed request/engine trend for `minutes`, `hour`, `day`, or `week` (default `day`), with an optional `engine` filter that scopes only the engine-attempt series; 400 for an unknown range or engine |
 | `/mcp` | POST/GET/DELETE | Stateless and session-based MCP transport |
 | `/search`, `/extract`, `/screenshot` | GET | Human-friendly HTTP wrappers around core browser operations |
+| `/extract` | POST | Same as GET, with a candidate domain hint in the JSON body (`{ "hint": {…} }`). The console's hint test pane uses it, because a script hint does not fit in a URL. The hint is validated before the page opens; an invalid one returns 400 with the failing field |
 | `/download/:id` | GET | Temporary screenshot download when enabled |
 | `/console/*` | GET/POST/PUT/DELETE | Management UI, config, logs, keys, hints, and console MCP proxy |
 

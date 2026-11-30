@@ -40,11 +40,21 @@ var ForwardHandler = (function() {
     });
   }
 
+  // Cross-extension contract (identical in the Chrome extension): a command
+  // naming a session we do not hold is answered with this error — never
+  // re-routed to the current tab, which would silently drive a page other
+  // than the one the client attached to (after a BiDi drop, every stale
+  // session would collapse onto one tab).
+  var SESSION_NOT_FOUND = { code: -32001, message: 'Session with given id not found' };
+
   function resolveMapping(sessionId, tabId, state) {
     if (sessionId) {
       var m = CDPSessionManager.findBySession(sessionId);
       if (m) return Promise.resolve(m);
+      return Promise.reject({ code: SESSION_NOT_FOUND.code, message: SESSION_NOT_FOUND.message });
     }
+    // Session-less commands only: an explicit tab, else the tab of the last
+    // attach (reset whenever that tab/context/BiDi session goes away).
     if (tabId) {
       return CDPSessionManager.attachToTab(tabId).catch(function() {
         return Promise.resolve(null);

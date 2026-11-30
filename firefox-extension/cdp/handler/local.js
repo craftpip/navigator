@@ -24,16 +24,28 @@ var LocalHandler = (function() {
     };
   }
 
+  /**
+   * Browser.close on a USER's browser (plan 87, mirrors Chrome plan 86): it
+   * used to remove chrome.windows.getCurrent() — the user's own window with
+   * all their tabs. Now it only closes the contexts navigator created
+   * (Target.createTarget tabs/windows) and drops every CDP session; the
+   * user's windows and tabs are never closed. With nothing agent-created to
+   * close it is a no-op that reports an error.
+   */
   function browserClose(context) {
+    var created = CDPSessionManager.getCreatedContexts();
     return CDPSessionManager.detachAll().then(function() {
-      return new Promise(function(resolve) {
-        chrome.windows.getCurrent(function(win) {
-          if (win && win.id !== undefined) {
-            chrome.windows.remove(win.id);
-          }
-          resolve({});
+      if (created.length === 0) {
+        return Promise.reject({
+          code: -32000,
+          message: 'Browser.close refused: this is the user\'s browser and the agent created no windows or tabs to close'
         });
-      });
+      }
+      return Promise.all(created.map(function(contextId) {
+        return BidiClient.send('browsingContext.close', { context: contextId, promptUnload: false })
+          .then(function() { CDPSessionManager.handleContextDestroyed(contextId); })
+          .catch(function() {});
+      })).then(function() { return {}; });
     });
   }
 
@@ -72,7 +84,9 @@ var LocalHandler = (function() {
       }
       // Window-backed context id. The window itself is created lazily by the
       // next createTarget carrying this id (createTarget forces type:'window').
-      var windowContextId = 'window-' + Date.now();
+      // Random suffix: two contexts created in the same millisecond (puppeteer
+      // creates them in parallel) must not collapse into one id.
+      var windowContextId = 'window-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
       _windowContextIds.add(windowContextId);
       return {
         browserContextId: windowContextId,

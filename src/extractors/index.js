@@ -8,8 +8,8 @@
  *   4. Run the format's extractor chain (ExtractorChain): the hint's format
  *      first, then its fallbacks when it returns nothing or — for selective
  *      extractors — keeps too little of the page's rendered text
- *   5. Truncate once to maxChars (single point of truncation)
- *   6. Post-processor runs as final step (single point of application)
+ *   5. Post-processor on the full extractor output (single point of application)
+ *   6. Truncate once to maxChars, last (single point of truncation)
  *   7. Return
  *
  * Every extractor follows the same contract:
@@ -293,16 +293,22 @@ export async function extractTextFromHtml({
       result.title = cleanWhitespace(doc.title || fallbackTitle || "");
     }
     if (debug && result.extractorNote) console.log(`[web_fetch] [${url}] extractor=${result.extractor} (${result.extractorNote})`);
-    result = truncateResult(result, maxChars);
 
     // ── Step 5: Post-processor (single pipeline step) ─────────────────
+    // Runs on the extractor's FULL output (the post-processor bounds its own
+    // input), so a model sees the page, not the first maxChars of it.
     // Screenshot format: pass screenshot as input to post-processor.
     if (pageFormat === "screenshot" && screenshot) {
       result._screenshotInput = screenshot;
     }
     result = await applyPostProcessor(result, { url, postProcessorModel, config, signal });
 
-    return result;
+    // ── Step 6: Truncate once, last ───────────────────────────────────
+    // After post-processing, so `text`, `truncated` and `textOriginalLength`
+    // all describe what is actually returned.
+    // Pipeline-internal inputs (_rawHtml, _screenshotInput) stop here.
+    const { _rawHtml, _screenshotInput, ...output } = result;
+    return truncateResult(output, maxChars);
   } catch (err) {
     if (signal?.aborted) throw signal.reason || err;
     if (debug) console.log(`[web_fetch] [${url}] extractTextFromHtml: catch_all error: ${err?.message}`);

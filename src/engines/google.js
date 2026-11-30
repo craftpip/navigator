@@ -1,5 +1,6 @@
 import { BrowserSearchDriver } from "./browser-driver.js";
 import { isGoogleHost, normalizeUrl } from "./util.js";
+import { lookupRedirect, mapWithConcurrency } from "./redirect.js";
 
 // Google result anchors point at an opaque `/goto?url=<token>` redirect (and
 // older layouts at `/url?q=<target>`). `/url` unwraps locally in normalizeUrl.
@@ -24,7 +25,14 @@ const RESULT_SELECTORS = [
 ];
 
 const EXTRACT_PAGE = () => {
-  const rows = Array.from(document.querySelectorAll("#search .MjjYud, #search .g, #rso > div"));
+  // The row selectors overlap (`#rso > div` wraps `.MjjYud`, which wraps
+  // `.g`), so one result matches several of them. Keep only the innermost
+  // rows — a wrapper that contains another selected row is not a result of
+  // its own — and drop repeated URLs, so the per-engine limit counts
+  // distinct results and no redirect is resolved twice.
+  const matched = Array.from(document.querySelectorAll("#search .MjjYud, #search .g, #rso > div"));
+  const rows = matched.filter((row) => !matched.some((other) => other !== row && row.contains(other)));
+  const seenUrls = new Set();
   const results = rows.map((row) => {
     const anchor = row.querySelector("a:has(h3)") || row.querySelector("h3")?.closest("a") || row.querySelector("a[href^='http']");
     const heading = row.querySelector("h3");
@@ -35,7 +43,11 @@ const EXTRACT_PAGE = () => {
       url: anchor?.href || "",
       snippet: snippetEl?.textContent || ""
     };
-  }).filter(r => r.title && r.url);
+  }).filter((r) => {
+    if (!r.title || !r.url || seenUrls.has(r.url)) return false;
+    seenUrls.add(r.url);
+    return true;
+  });
 
   const answerNodes = [
     ...document.querySelectorAll("#search .kno-rdesc span, #search [data-attrid='wa:/description']"),
@@ -62,19 +74,10 @@ export class GoogleEngine extends BrowserSearchDriver {
     return `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&udm=14`;
   }
 
-  async extract(page) {
-    const extracted = await super.extract(page);
+  async extract(page, request = {}) {
+    const extracted = await this.withNavigationRetry(() => this.extractViaEvaluate(page, this.extractPage));
     const gate = { declined: false };
-    const urls = new Array(extracted.results.length).fill("");
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < extracted.results.length) {
-        const index = cursor;
-        cursor += 1;
-        urls[index] = await this.resolveResultUrl(extracted.results[index].url, gate);
-      }
-    };
-    await Promise.all(Array.from({ length: REDIRECT_RESOLVE_CONCURRENCY }, worker));
+    const urls = await mapWithConcurrency(extracted.results, REDIRECT_RESOLVE_CONCURRENCY, (item) => this.resolveResultUrl(item.url, gate));
     // Anything still on a google.* host is Google chrome (maps, images, "more
     // results"), or a redirect Google would not resolve — never a web result.
     const results = extracted.results
@@ -83,6 +86,7 @@ export class GoogleEngine extends BrowserSearchDriver {
     if (gate.declined && extracted.results.length && !results.length) {
       throw new Error("Google withheld result URLs behind its redirect verification page (/goto)");
     }
+    this.assertRelevant(results, request.query);
     return { ...extracted, results };
   }
 
@@ -96,27 +100,10 @@ export class GoogleEngine extends BrowserSearchDriver {
     }
     if (!isGoogleHost(unwrapped) || parsed.pathname !== "/goto") return unwrapped;
     if (gate.declined) return "";
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REDIRECT_RESOLVE_TIMEOUT_MS);
-    try {
-      const response = await fetch(unwrapped, {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers: this.config?.userAgent ? { "user-agent": this.config.userAgent } : {}
-      });
-      const location = response.headers.get("location") || "";
-      try { await response.body?.cancel(); } catch { /* body already consumed */ }
-      if (!location) {
-        gate.declined = true;
-        return "";
-      }
-      return normalizeUrl(new URL(location, unwrapped).toString());
-    } catch {
-      return "";
-    } finally {
-      clearTimeout(timer);
-    }
+    const { location, status } = await lookupRedirect(unwrapped, { timeoutMs: REDIRECT_RESOLVE_TIMEOUT_MS, userAgent: this.config?.userAgent });
+    if (location) return normalizeUrl(location);
+    // A reply without a redirect is Google's verification page: stop asking.
+    if (status) gate.declined = true;
+    return "";
   }
 }

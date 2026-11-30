@@ -43,7 +43,8 @@
     "lint:fix": "eslint --fix src/ scripts/ tests/ --ignore-pattern src/web-console/dist/**",
     "release:patch": "npm version patch",
     "release:minor": "npm version minor",
-    "release:major": "npm version major"
+    "release:major": "npm version major",
+    "test:core": "node --test tests/web-search-core.node.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

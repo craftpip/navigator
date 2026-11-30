@@ -7,18 +7,25 @@
 //   /relay           the extensions (Chrome + Firefox) dial INTO us: hello, PIN
 //                    pairing, session tokens, heartbeat, tab listing, and CDP
 //                    message transport (commands out, responses/events in).
-//   /browser/<name>  a PURE CDP endpoint (no auth, direct connect) that
-//                    puppeteer dials with connect({ browserWSEndpoint }) to
-//                    drive the paired remote browser. It speaks browser-level
-//                    CDP to the puppeteer client and translates every command
-//                    into /relay traffic for the extension.
+//   /browser/<name>  a PURE CDP endpoint that puppeteer dials with
+//                    connect({ browserWSEndpoint }) to drive the paired
+//                    remote browser. It speaks browser-level CDP to the
+//                    puppeteer client and translates every command into
+//                    /relay traffic for the extension.
 //
-// Auth lives ONLY on /relay. The CDP gateway is intentionally unauthenticated
-// (same trust boundary as /extract). PINs are in-memory, per-connection-attempt,
+// /relay authenticates extensions (session token or PIN; PIN attempts are
+// throttled per IP and per name — PairingThrottle). /browser/<name> is gated
+// by the `gatewayAuth` hook the host passes to init(): in navigator that is
+// the shared raw-CDP policy in cdp-share.js (authorizeRelayGateway), the same
+// one /cdp/<name> uses — navigator's own internal key, or an API key whose
+// allowed_browsers grants the browser while ENABLE_CDP_SHARING is on. The
+// public gateway URL (gatewayWsUrl) never carries a key; only the in-process
+// dial (internalGatewayUrl) does. PINs are in-memory, per-connection-attempt,
 // expire after PIN_EXPIRY_MS, and are printed to the navigator console. Session
-// tokens ARE durable — persisted in SQLite (relay_sessions) and restored in
+// tokens ARE durable — persisted in SQLite (relay_sessions, one token per
+// name: re-pairing a name revokes its previous token) and restored in
 // init(), so a navigator restart never forces a re-PIN. Known relay browsers
-// (any extension that dials in, regardless of pairing) are ALSO persisted
+// (any extension that has AUTHENTICATED at least once) are ALSO persisted
 // (known_relay_browsers) so forget() — which clears ONLY the pairing — keeps the
 // dashboard row visible until remove() (or a BROWSERS config removal) exists.
 //
@@ -49,7 +56,7 @@ const GATEWAY_WAIT_MS = 3_000;
 // explicit error so the caller fails fast. Mirrors the standard op window so a
 // healthy-but-slow command (heavy evaluate, big screenshot serialization) is
 // never false-faulted.
-const RELAY_COMMAND_TIMEOUT_MS = 60_000;
+export const RELAY_COMMAND_TIMEOUT_MS = 60_000;
 // Created-target attach retry: the gateway acks Target.createTarget and then
 // attaches the new tab; puppeteer hard-waits 30s (waitForTarget default) for the
 // synthesized attachedToTarget. If the extension socket flaps between the two,
@@ -57,6 +64,20 @@ const RELAY_COMMAND_TIMEOUT_MS = 60_000;
 // the ack is never the thing that hangs.
 const CREATOR_ATTACH_ATTEMPTS = 4;
 const CREATOR_ATTACH_RETRY_MS = 750;
+// Browser names are dashboard labels, URL path segments (/browser/<name>) and
+// SQLite keys. The popups allow letters, digits, space, - _ . ( ) and Latin
+// accents up to 48 chars; the server accepts a little more (any letter or
+// digit, apostrophe, plus) up to 64 so an older/other extension still pairs.
+const BROWSER_NAME_MAX = 64;
+const BROWSER_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} _.()'+-]*$/u;
+
+export function validateBrowserName(name) {
+  const value = typeof name === "string" ? name.trim() : "";
+  if (!value) return "navigator-hello requires browserName";
+  if (value.length > BROWSER_NAME_MAX) return `browserName must be ${BROWSER_NAME_MAX} characters or fewer`;
+  if (!BROWSER_NAME_RE.test(value)) return "browserName may only contain letters, digits, spaces and - _ . ( ) ' +";
+  return null;
+}
 
 function log(message, ...args) {
   console.error(`[relay] ${message}`, ...args);
@@ -84,6 +105,112 @@ function clientSessions(client) {
   if (!client.sessionForTarget) client.sessionForTarget = new Map();
   return client.sessionForTarget;
 }
+
+/** client-facing session id -> live extension session id (after a re-attach). */
+function sessionAliases(entry) {
+  if (!entry.sessionAliases) entry.sessionAliases = new Map();
+  return entry.sessionAliases;
+}
+
+/** targetId -> Map(method -> params) of domain-state commands to replay on re-attach. */
+function sessionDomains(entry) {
+  if (!entry.sessionDomains) entry.sessionDomains = new Map();
+  return entry.sessionDomains;
+}
+
+// Session-scoped commands whose effect lives in the debugger session, so a
+// re-established session must receive them again (`X.disable` cancels `X.enable`).
+const DOMAIN_STATE_RE = /\.enable$|^Page\.setLifecycleEventsEnabled$/;
+
+/**
+ * A command failed because the extension no longer knows the session id it
+ * was sent with. Extensions reply CDP -32001 "Session with given id not
+ * found" for an unknown session (they used to fall back to the current tab).
+ */
+function isUnknownSessionError(error) {
+  if (!error) return false;
+  return error.code === -32001 || /Session with given id not found/i.test(String(error.message || ""));
+}
+
+/**
+ * A command failed because the debugger session or the tab itself is gone —
+ * the extension lost its attach (banner closed, tab closed). Only these
+ * clear the target's session mapping.
+ *
+ * NOT stale: "Cannot find context with specified id" / "Execution context was
+ * destroyed". Those only mean the command named an execution context that a
+ * navigation replaced; the session is alive and keeps sending events. Dropping
+ * the mapping for them orphaned the session's events (plan 88 B1): the client
+ * never saw executionContextCreated / frameNavigated again, so every later
+ * evaluate on the tab waited for a context forever.
+ */
+const DEAD_SESSION_ERROR_RE = /Tab not attached|No target found|Target closed|Session closed/i;
+
+function isDeadSessionError(error) {
+  return DEAD_SESSION_ERROR_RE.test(String(error?.message || ""));
+}
+
+/**
+ * PIN-guess throttling (plan 84 §5). A PIN is 1-in-10^6, and a wrong PIN
+ * closes the socket, so without a limit a peer could simply reconnect and
+ * guess again forever. Failures are counted per key (`ip:<addr>`,
+ * `name:<browser>`, `req:<addr>` for PIN requests); `maxFailures` within
+ * `windowMs` locks the key for an exponentially growing period (base,
+ * doubling per lockout, capped). A successful pairing clears its keys.
+ */
+export class PairingThrottle {
+  #buckets = new Map(); // key -> { failures: number[], lockedUntil, lockouts }
+
+  constructor({ windowMs = 10 * 60_000, maxFailures = 5, baseLockMs = 60_000, maxLockMs = 30 * 60_000, now = () => Date.now() } = {}) {
+    this.windowMs = windowMs;
+    this.maxFailures = maxFailures;
+    this.baseLockMs = baseLockMs;
+    this.maxLockMs = maxLockMs;
+    this.now = now;
+  }
+
+  /** Milliseconds until `key` may try again (0 = not locked). */
+  lockedFor(key) {
+    const bucket = this.#buckets.get(key);
+    if (!bucket) return 0;
+    return Math.max(0, bucket.lockedUntil - this.now());
+  }
+
+  /** Record one failure; returns the lock length when this failure locks the key, else 0. */
+  recordFailure(key, maxFailures = this.maxFailures) {
+    const now = this.now();
+    let bucket = this.#buckets.get(key);
+    if (!bucket) {
+      bucket = { failures: [], lockedUntil: 0, lockouts: 0 };
+      this.#buckets.set(key, bucket);
+    }
+    bucket.failures = bucket.failures.filter((t) => now - t < this.windowMs);
+    bucket.failures.push(now);
+    if (bucket.failures.length < maxFailures) return 0;
+    bucket.failures = [];
+    bucket.lockouts += 1;
+    const lockMs = Math.min(this.baseLockMs * 2 ** (bucket.lockouts - 1), this.maxLockMs);
+    bucket.lockedUntil = now + lockMs;
+    return lockMs;
+  }
+
+  reset(key) {
+    this.#buckets.delete(key);
+  }
+
+  /** Drop buckets with no recent failure and no active or recent lock. */
+  sweep() {
+    const now = this.now();
+    for (const [key, bucket] of [...this.#buckets]) {
+      const recent = bucket.failures.some((t) => now - t < this.windowMs);
+      if (!recent && now - bucket.lockedUntil > this.maxLockMs) this.#buckets.delete(key);
+    }
+  }
+}
+
+// PIN requests per IP within the window before that IP is locked out; wrong
+// PINs use the throttle's own (lower) maxFailures for both IP and name.
+const PIN_REQUESTS_PER_WINDOW = 20;
 
 /**
  * Domain-enable semantics for the shared tab debugger.
@@ -134,9 +261,12 @@ class SharedDebuggerDomains {
  * | 4007 | HELLO_TIMEOUT    | /relay    | reconnects with backoff                      |
  * | 4008 | PROTOCOL_ERROR   | /relay    | reconnects with backoff                      |
  * | 4009 | SUPERSEDED       | /relay    | stops; another connection took the pairing   |
+ * | 4010 | PAIRING_BUSY     | /relay    | reconnects with backoff (a PIN is pending)   |
+ * | 4011 | RATE_LIMITED     | /relay    | reconnects with backoff (PIN lockout)        |
  *
  * 4000 is reserved for PIN failures. Transient handshake problems
- * (timeout, malformed hello) use the reconnectable 4007/4008: extensions
+ * (timeout, malformed hello, a pairing already pending for the name, a PIN
+ * lockout) use the reconnectable 4007/4008/4010/4011: extensions
  * older than chrome 0.4.5 / firefox 0.2.3 treat any unknown code as
  * "reconnect", so these stay backward compatible.
  */
@@ -149,8 +279,57 @@ export const RelayCloseCode = Object.freeze({
   NAME_COLLISION: 4006,
   HELLO_TIMEOUT: 4007,
   PROTOCOL_ERROR: 4008,
-  SUPERSEDED: 4009
+  SUPERSEDED: 4009,
+  PAIRING_BUSY: 4010,
+  RATE_LIMITED: 4011
 });
+
+/**
+ * Who may open a /relay socket and how much an unauthenticated one may do
+ * (plan 90 R9). WebSockets are not bound by CORS, so without these rules any
+ * web page the user visits could open /relay, hold a name's pending PIN (the
+ * real browser then gets PAIRING_BUSY) or stream huge frames.
+ *
+ *   - Origin: a browser extension (chrome-extension:// / moz-extension://) or
+ *     no Origin at all (non-browser clients). A web page cannot forge it.
+ *   - At most MAX_UNAUTHENTICATED_PER_IP sockets per peer address may be in
+ *     the handshake at once; a slot frees when the socket authenticates or closes.
+ *   - Before authentication a frame may be at most PRE_AUTH_MAX_FRAME_BYTES.
+ */
+export class RelayAdmission {
+  static ALLOWED_ORIGIN_RE = /^(chrome-extension|moz-extension):\/\/[^/]+\/?$/i;
+  static MAX_UNAUTHENTICATED_PER_IP = 8;
+  static PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024;
+
+  constructor() {
+    this._unauthenticated = new Map(); // ip -> open handshake sockets
+  }
+
+  /** null when the Origin header is acceptable, else the reason. */
+  originProblem(origin) {
+    if (origin == null || origin === "") return null;
+    return RelayAdmission.ALLOWED_ORIGIN_RE.test(String(origin)) ? null : `origin ${String(origin).slice(0, 80)} is not a browser extension`;
+  }
+
+  /** Reserve a handshake slot for `ip`; returns a release function, or null when full. */
+  reserve(ip) {
+    const count = this._unauthenticated.get(ip) || 0;
+    if (count >= RelayAdmission.MAX_UNAUTHENTICATED_PER_IP) return null;
+    this._unauthenticated.set(ip, count + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this._unauthenticated.get(ip) || 1) - 1;
+      if (left <= 0) this._unauthenticated.delete(ip);
+      else this._unauthenticated.set(ip, left);
+    };
+  }
+
+  frameTooLargeBeforeAuth(byteLength) {
+    return byteLength > RelayAdmission.PRE_AUTH_MAX_FRAME_BYTES;
+  }
+}
 
 /**
  * A /relay socket that has not authenticated yet. It carries the hello
@@ -161,8 +340,9 @@ export const RelayCloseCode = Object.freeze({
  * entry.
  */
 class ExtensionHandshake {
-  constructor(ws) {
+  constructor(ws, ip = "") {
     this.ws = ws;
+    this.ip = ip; // peer address — the per-IP PIN throttle key
     this.name = null; // set by the hello
     this.platform = null;
     this.extensionVersion = null;
@@ -181,8 +361,9 @@ class ExtensionHandshake {
 
   /** Record the hello. Returns an error string when it is unusable. */
   acceptHello(msg) {
-    const name = typeof msg.browserName === "string" ? msg.browserName.trim() : "";
-    if (!name) return "navigator-hello requires browserName";
+    const problem = validateBrowserName(msg.browserName);
+    if (problem) return problem;
+    const name = msg.browserName.trim();
     this.name = name;
     if (PLUGIN_PLATFORMS.has(msg.platform)) this.platform = msg.platform;
     if (typeof msg.extensionVersion === "string") this.extensionVersion = msg.extensionVersion;
@@ -261,6 +442,7 @@ export class RelayServer {
     this._nextCommandId = 1;
     this._pendingCommands = new Map(); // globalId -> { clientId, id, marker?, targetId?, resolve? }
     this._heartbeat = null;
+    this._pinThrottle = new PairingThrottle();
   }
 
   init({ server, host, port, configuredBrowsers, gatewayAuth, navigatorGatewayKey } = {}) {
@@ -269,6 +451,7 @@ export class RelayServer {
     if (host) this._host = host;
     if (port) this._port = port;
     this._wss = new WebSocketServer({ noServer: true });
+    this._admission = new RelayAdmission();
     this._gatewayAuth = typeof gatewayAuth === "function" ? gatewayAuth : null;
     if (navigatorGatewayKey) this._navigatorGatewayKey = String(navigatorGatewayKey);
 
@@ -378,7 +561,15 @@ export class RelayServer {
     }
 
     server.on("upgrade", (req, socket, head) => {
-      this._handleUpgrade(req, socket, head);
+      // An upgrade listener runs outside any request handler: a throw here would
+      // reach process-level uncaughtException (and exit under hang-restart), so
+      // anything unexpected only costs this one socket (plan 90 R3).
+      try {
+        this._handleUpgrade(req, socket, head);
+      } catch (error) {
+        log(`upgrade ${String(req.url || "").slice(0, 120)} failed: ${error?.message || error}`);
+        try { socket.destroy(); } catch {}
+      }
     });
 
     if (this._heartbeat) clearInterval(this._heartbeat);
@@ -388,8 +579,28 @@ export class RelayServer {
     log(`mounted: /relay (extensions) + /browser/<name> (pure CDP, host=${this._host} port=${this._port})`);
   }
 
-  gatewayWsUrl(name, key = null) {
-    const base = `ws://${this._host}:${this._port}/browser/${encodeURIComponent(name)}`;
+  /**
+   * The public gateway URL for a relay browser — what status rows, health and
+   * error messages show. It never carries a key: navigator's internal key
+   * opens the gateway without any allow-list, so it must not leak into
+   * anything a client can read. External clients append their own ?key=.
+   */
+  gatewayWsUrl(name) {
+    return `ws://${this._host}:${this._port}/browser/${encodeURIComponent(name)}`;
+  }
+
+  /**
+   * The URL navigator's own in-process puppeteer dials: the gateway path over
+   * loopback plus navigator's internal gateway key (or `key` when given).
+   * Internal only.
+   */
+  internalGatewayUrl(name, key = null) {
+    // Navigator dials its own HTTP server, so go over loopback: the public
+    // host (MCP_API_HOST) can be a LAN address the container cannot reach
+    // from inside — a host firewall that drops container→host traffic made
+    // every relay browser "unreachable" on a dev box (plan 88). The server
+    // listens on 0.0.0.0, so loopback always reaches it.
+    const base = `ws://127.0.0.1:${this._port}/browser/${encodeURIComponent(name)}`;
     const useKey = key || this._navigatorGatewayKey;
     if (!useKey) return base;
     try {
@@ -621,6 +832,23 @@ export class RelayServer {
   }
 
   /**
+   * The cached tab row for a real browser targetId, across every relay
+   * browser: `{ name, tab }`, or null when no connected browser lists it. The
+   * extension pushes its tab list on every tab change, so this is what the
+   * user's browser actually shows (url, title) — not puppeteer's view.
+   * @param {string} targetId
+   */
+  findTab(targetId) {
+    const tid = String(targetId || "");
+    if (!tid) return null;
+    for (const [name, entry] of this._entries) {
+      const tab = (entry.tabs || []).find((t) => t && t.targetId === tid);
+      if (tab) return { name, tab };
+    }
+    return null;
+  }
+
+  /**
    * Tabs for a relay browser, refreshed only when the cached list is older
    * than `maxAgeMs`, and never waiting longer than `waitMs` for the extension.
    * For snapshot callers (Target.getTargets) that must not stall on a slow
@@ -714,6 +942,18 @@ export class RelayServer {
       seen.add(pairedName);
     }
 
+    // A PIN pairing for a name that has never authenticated: shown (with its
+    // PIN) while it is pending, but never written to the known registry — an
+    // unauthenticated hello must not leave a durable row behind.
+    for (const [pendingName] of this._pairings) {
+      if (seen.has(pendingName)) continue;
+      if (configByRelayName.has(pendingName)) continue;
+      if (this._entries.has(pendingName)) continue;
+      const pairing = this._pairings.get(pendingName);
+      out.push(this._statusFor({ name: pendingName, role: ["default"], type: "navigator-cdp", plugin: pairing?.platform || "auto", configured: false }));
+      seen.add(pendingName);
+    }
+
     // Known but never-configured (dynamic) relay browsers that are not live
     // and not paired — emitted as "disconnected — not paired". forget() clears
     // only the pairing, so the row survives until remove() or a BROWSERS
@@ -783,18 +1023,41 @@ export class RelayServer {
     }
     const match = url.pathname.match(/^\/browser\/([^/]+)$/);
     if (match) {
-      this._handleGatewayUpgrade(decodeURIComponent(match[1]), req, socket, head);
+      let name;
+      try {
+        name = decodeURIComponent(match[1]);
+      } catch {
+        socket.destroy(); // malformed %-escape (e.g. /browser/%E0)
+        return;
+      }
+      this._handleGatewayUpgrade(name, req, socket, head);
       return;
     }
     socket.destroy();
   }
 
   _handleExtensionUpgrade(req, socket, head) {
+    const ip = String(req.socket?.remoteAddress || "");
+    const refuse = (status, reason) => {
+      log(`/relay upgrade from ${ip} refused: ${reason}`);
+      try { socket.write(`HTTP/1.1 ${status} ${status === 403 ? "Forbidden" : "Too Many Requests"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch {}
+      try { socket.destroy(); } catch {}
+    };
+    const originProblem = this._admission.originProblem(req.headers?.origin);
+    if (originProblem) return refuse(403, originProblem);
+    const release = this._admission.reserve(ip);
+    if (!release) return refuse(429, "too many unauthenticated relay sockets from this address");
     this._wss.handleUpgrade(req, socket, head, (ws) => {
-      this._handleExtension(ws);
+      this._handleExtension(ws, ip, release);
     });
   }
 
+  /**
+   * /browser/<name>. The `gatewayAuth` hook (sync or async) decides:
+   * null/undefined = accept, `{ status, error }` = refuse, `{ onAccept(ws) }`
+   * = accept and hand the socket to the host (it registers the client for
+   * periodic re-authorisation). A hook that throws refuses with 401.
+   */
   _handleGatewayUpgrade(name, req, socket, head) {
     let url;
     try {
@@ -803,16 +1066,31 @@ export class RelayServer {
       socket.destroy();
       return;
     }
-    if (typeof this._gatewayAuth === "function") {
-      const result = this._gatewayAuth(req, url);
-      if (result && result.status) {
-        this._writeUpgradeError(socket, result.status, result.error);
-        return;
+    const upgrade = (onAccept) => {
+      try {
+        this._wss.handleUpgrade(req, socket, head, (ws) => {
+          try { onAccept?.(ws); } catch (e) { log(`gateway onAccept for "${name}" failed: ${e?.message || e}`); }
+          this.attachGatewayClient(name, ws);
+        });
+      } catch {
+        try { socket.destroy(); } catch {}
       }
+    };
+    if (typeof this._gatewayAuth !== "function") {
+      upgrade(null);
+      return;
     }
-    this._wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachGatewayClient(name, ws);
-    });
+    Promise.resolve()
+      .then(() => this._gatewayAuth(req, url, name))
+      .then((result) => {
+        if (result && result.status) {
+          this._writeUpgradeError(socket, result.status, result.error);
+          return;
+        }
+        upgrade(result && typeof result.onAccept === "function" ? result.onAccept : null);
+      }, () => {
+        this._writeUpgradeError(socket, 401, "CDP requires an API key (?key= or Authorization header)");
+      });
   }
 
   _writeUpgradeError(socket, status, message) {
@@ -839,8 +1117,8 @@ export class RelayServer {
    * messages are connected traffic — for as long as it is still the entry's
    * socket (a superseded or torn-down socket's late frames are dropped).
    */
-  _handleExtension(ws) {
-    const handshake = new ExtensionHandshake(ws);
+  _handleExtension(ws, ip = "", releaseAdmission = () => {}) {
+    const handshake = new ExtensionHandshake(ws, ip);
     let entry = null;
 
     handshake.startHelloTimer(HELLO_TIMEOUT_MS, () => {
@@ -848,6 +1126,10 @@ export class RelayServer {
     });
 
     ws.on("message", (data) => {
+      if (!entry && this._admission.frameTooLargeBeforeAuth(data?.length ?? data?.byteLength ?? 0)) {
+        handshake.close(RelayCloseCode.PROTOCOL_ERROR, "frame too large before authentication");
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(String(data));
@@ -857,6 +1139,7 @@ export class RelayServer {
       if (!msg || typeof msg !== "object") return;
       if (!entry) {
         entry = this._onHandshakeMessage(handshake, msg);
+        if (entry) releaseAdmission();
         return;
       }
       if (entry.ws !== ws || this._entries.get(entry.name) !== entry) return;
@@ -865,6 +1148,7 @@ export class RelayServer {
     });
 
     ws.on("close", () => {
+      releaseAdmission();
       handshake.clearHelloTimer();
       if (handshake.greeted && this._pairings.get(handshake.name) === handshake) this._pairings.delete(handshake.name);
       if (entry && entry.ws === ws) {
@@ -907,8 +1191,6 @@ export class RelayServer {
         }
         return null;
       }
-      this._rememberKnown(name, handshake.platform);
-
       if (handshake.sessionToken) {
         if (this._tokenToName.get(handshake.sessionToken) !== name) {
           // A token that is stale or belongs to a different browser is a
@@ -919,6 +1201,7 @@ export class RelayServer {
           return null;
         }
         log(`extension "${name}" reconnected with valid session token`);
+        this._rememberKnown(name, handshake.platform);
         const entry = this._bindExtension(handshake);
         sendJson(entry.ws, { type: "connected", sessionToken: handshake.sessionToken });
         this._applyHelloDescription(entry, handshake);
@@ -944,13 +1227,24 @@ export class RelayServer {
     }
     if (String(msg.pin) !== handshake.pin.pin) {
       this._pairings.delete(name);
-      log(`extension "${name}" submitted wrong PIN`);
+      const ipLock = this._pinThrottle.recordFailure(`ip:${handshake.ip}`);
+      const nameLock = this._pinThrottle.recordFailure(`name:${name}`);
+      const lock = Math.max(ipLock, nameLock);
+      log(`extension "${name}" submitted wrong PIN` + (lock ? ` — PIN pairing locked for ${Math.ceil(lock / 1000)}s` : ""));
       handshake.close(RelayCloseCode.PIN_REJECTED, "Invalid PIN");
       return null;
     }
     this._pairings.delete(name);
     handshake.pin = null;
+    this._pinThrottle.reset(`ip:${handshake.ip}`);
+    this._pinThrottle.reset(`name:${name}`);
+    this._pinThrottle.reset(`req:${handshake.ip}`);
+    this._rememberKnown(name, handshake.platform);
     const entry = this._bindExtension(handshake);
+    // One live token per name: a re-pair revokes every earlier token for this
+    // name, so a previous (possibly leaked) token stops authenticating at once
+    // instead of at the next restart (the DB already keeps one row per name).
+    this._revokeTokensFor(name);
     entry.sessionToken = randomUUID().replace(/-/g, "");
     this._tokenToName.set(entry.sessionToken, name);
     try {
@@ -974,8 +1268,33 @@ export class RelayServer {
    */
   _beginPinPairing(handshake) {
     const name = handshake.name;
+    // Throttled peers or names get no PIN at all (and nothing is printed).
+    const locked = Math.max(
+      this._pinThrottle.lockedFor(`ip:${handshake.ip}`),
+      this._pinThrottle.lockedFor(`name:${name}`),
+      this._pinThrottle.lockedFor(`req:${handshake.ip}`)
+    );
+    if (locked) {
+      log(`extension "${name}" PIN request refused — too many attempts (retry in ${Math.ceil(locked / 1000)}s)`);
+      handshake.close(RelayCloseCode.RATE_LIMITED, `too many PIN attempts — retry in ${Math.ceil(locked / 1000)}s`);
+      return;
+    }
+    // A pending, unexpired pairing on a live socket keeps its PIN: an
+    // unauthenticated hello for the same name must not cancel the PIN the
+    // real user is about to type (that was a free denial of service). The
+    // newcomer retries with backoff; the pending one ends on success, on a
+    // wrong PIN, on expiry (heartbeat sweep) or when its socket closes.
     const previous = this._pairings.get(name);
-    if (previous && previous !== handshake) previous.close(RelayCloseCode.PIN_REJECTED, "PIN request superseded");
+    if (previous && previous !== handshake) {
+      if (!previous.closed && !previous.pinExpired() && previous.ws.readyState === previous.ws.OPEN) {
+        log(`extension "${name}" PIN request refused — a pairing for this name is already pending`);
+        handshake.close(RelayCloseCode.PAIRING_BUSY, "a PIN pairing for this name is already pending");
+        return;
+      }
+      this._pairings.delete(name);
+      previous.close(RelayCloseCode.PIN_REJECTED, "PIN request superseded");
+    }
+    this._pinThrottle.recordFailure(`req:${handshake.ip}`, PIN_REQUESTS_PER_WINDOW);
     const pin = handshake.issuePin();
     this._pairings.set(name, handshake);
     this._printPin(name, pin);
@@ -1099,12 +1418,20 @@ export class RelayServer {
       }
     };
     const targetId = entry.tabIdToTarget.get(tabIdStr);
+    // Chrome detaches the tab's debugger once its last session is detached
+    // and reports tab_detached(reason "target_detached"). That is the echo of
+    // a detach the gateway itself forwarded (_handleDetachFromTarget already
+    // cleared the maps); if a client re-attached meanwhile, the session now
+    // mapped is the NEW one and must not be torn down by the old echo.
+    if (targetId && msg.reason === "target_detached" && entry.expectedDetach?.has(targetId)) {
+      entry.expectedDetach.delete(targetId);
+      if (entry.sessionForTarget.has(targetId)) return;
+    }
     if (targetId) {
       const sess = entry.sessionForTarget.get(targetId);
       if (sess) {
         notifyAndForget(targetId);
-        entry.sessionForTarget.delete(targetId);
-        entry.extSessionToTarget.delete(sess);
+        this._dropEntrySession(entry, targetId);
         log(`extension "${name}" detached tab ${msg.tabId} (target ${targetId}) reason=${msg.reason || ""} — cleared stale session`);
       }
       return;
@@ -1115,8 +1442,7 @@ export class RelayServer {
       const mappedTab = [...entry.tabIdToTarget.entries()].find(([, v]) => v === tid)?.[0];
       if (mappedTab !== tabIdStr) continue;
       notifyAndForget(tid);
-      entry.sessionForTarget.delete(tid);
-      entry.extSessionToTarget.delete(sess);
+      this._dropEntrySession(entry, tid);
       log(`extension "${name}" detached tab ${msg.tabId} (session ${sess}) — cleared stale session (fallback)`);
       break;
     }
@@ -1149,8 +1475,10 @@ export class RelayServer {
         descriptionUpdatedAt: meta?.updatedAt || null,
         tabs: [],
         tabWaiters: [],
-        sessionForTarget: new Map(), // targetId -> extSessionId
+        sessionForTarget: new Map(), // targetId -> extSessionId (ONE shared extension session per target)
         extSessionToTarget: new Map(), // extSessionId -> targetId
+        sessionAliases: new Map(), // client-facing sessionId -> live extSessionId (after a re-attach)
+        sessionDomains: new Map(), // targetId -> Map(method -> params) replayed on re-attach
         tabIdToTarget: new Map(),
         clients: new Map(), // gatewayClientId -> client
         lastActivity: Date.now()
@@ -1171,12 +1499,11 @@ export class RelayServer {
     entry.tornDown = true;
     // Flush every pending command for THIS entry's clients so gateway clients
     // (puppeteer) get clean "browser disconnected" errors instead of hanging
-    // until their own timeout. The pending map is instance-level
-    // (this._pendingCommands) — match by gateway clientId, or by the entryName
-    // tag carried on attach / sendCommand pendings (which have clientId null).
+    // until their own timeout. Every pending records its owning entry
+    // (_trackPending), so only this browser's commands are flushed — never
+    // another browser's, including clientId-less ones like orphan closeTargets.
     for (const [id, pending] of [...this._pendingCommands]) {
-      if (pending.entryName && pending.entryName !== entry.name) continue;
-      if (pending.clientId != null && !entry.clients.has(pending.clientId)) continue;
+      if (pending.owner !== entry) continue;
       this._pendingCommands.delete(id);
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.marker === "attach") {
@@ -1201,6 +1528,19 @@ export class RelayServer {
       this._closeGatewayClient(entry, client, "browser disconnected");
     }
     if (this._entries.get(entry.name) === entry) this._entries.delete(entry.name);
+  }
+
+  /** Drop every session token mapped to `name` (memory only; the DB row is replaced by the caller). */
+  _revokeTokensFor(name) {
+    let revoked = 0;
+    for (const [token, n] of [...this._tokenToName.entries()]) {
+      if (n === name) {
+        this._tokenToName.delete(token);
+        revoked++;
+      }
+    }
+    if (revoked) log(`revoked ${revoked} previous session token(s) for "${name}"`);
+    return revoked;
   }
 
   _printPin(name, pin) {
@@ -1444,6 +1784,7 @@ export class RelayServer {
         // Forwarded in the order the client sent them, even when one waits
         // for a shared-domain reset first (see ClientForwardQueue).
         const reset = sessionId ? SharedDebuggerDomains.resetBefore(method) : null;
+        if (sessionId) this._recordDomainState(entry, sessionId, method, params);
         await client.forwardQueue.enqueue(async () => {
           if (reset) await this._resetSharedDomain(entry, sessionId, reset);
           this._sendExtensionCommand(entry, { id, method, params, sessionId }, client.id);
@@ -1467,15 +1808,32 @@ export class RelayServer {
     }
   }
 
+  /**
+   * Register a command sent to an extension and return the wire id. Every
+   * pending is owned by the entry it was sent to: only that browser's socket may
+   * answer it (_onCdpResponse) and only that browser's teardown flushes it.
+   * Without the owner, any paired extension could answer another browser's
+   * command — including Runtime.evaluate results (plan 90 R2).
+   */
+  _trackPending(entry, pending) {
+    const globalId = this._nextCommandId++;
+    pending.owner = entry;
+    pending.entryName = entry.name;
+    this._pendingCommands.set(globalId, pending);
+    return globalId;
+  }
+
   _sendExtensionCommand(entry, { id, method, params, sessionId }, clientId, timeoutMs = RELAY_COMMAND_TIMEOUT_MS) {
     if (!this._canSend(entry)) {
       const client = entry.clients.get(clientId);
       if (client) this._reply(client, id, null, new Error("browser disconnected"));
       return;
     }
-    const globalId = this._nextCommandId++;
-    const pending = { clientId, id, sessionId, method, params: params || {} };
-    this._pendingCommands.set(globalId, pending);
+    // `sessionId` is the id the client used (echoed on the reply); the
+    // extension gets the live session it currently maps to.
+    const extSessionId = sessionId ? this._extSession(entry, sessionId) : undefined;
+    const pending = { clientId, id, sessionId, extSessionId, method, params: params || {} };
+    const globalId = this._trackPending(entry, pending);
     // Every forwarded command carries a reply deadline so a dropped response
     // (extension flap, suspended SW) surfaces as a clean error to the awaiting
     // client instead of an orphaned pending that outlives the client's wait.
@@ -1494,8 +1852,112 @@ export class RelayServer {
       }
     }, timeoutMs);
     const msg = { id: globalId, method, params: params || {} };
-    if (sessionId) msg.sessionId = sessionId;
+    if (extSessionId) msg.sessionId = extSessionId;
     sendJson(entry.ws, msg);
+  }
+
+  // ---- Shared extension sessions ------------------------------------------
+  //
+  // The extension attaches ONE debugger session per target; every gateway
+  // client (navigator's puppeteer, /cdp clients) shares it. A client's detach
+  // therefore only drops that client's reference; the extension session is
+  // detached when the last client lets go. When the extension loses a session
+  // anyway (it answers -32001 "Session with given id not found"), the target
+  // is re-attached and the client-facing id is aliased to the new session, so
+  // clients keep the id they already hold.
+
+  /** The extension session a client-facing session id currently maps to. */
+  _extSession(entry, sessionId) {
+    return sessionAliases(entry).get(sessionId) || sessionId;
+  }
+
+  /** Gateway clients still holding a session for `targetId`. */
+  _sessionHolders(entry, targetId) {
+    let holders = 0;
+    for (const client of entry.clients.values()) {
+      if (client.sessionForTarget && client.sessionForTarget.has(targetId)) holders++;
+    }
+    return holders;
+  }
+
+  /**
+   * Forget the extension session for `targetId` entirely: entry maps, every
+   * alias pointing at it, and its recorded domain state. Returns the dropped
+   * extension session id, or null.
+   */
+  _dropEntrySession(entry, targetId) {
+    const sess = entry.sessionForTarget.get(targetId);
+    entry.sessionForTarget.delete(targetId);
+    if (sess) entry.extSessionToTarget.delete(sess);
+    const aliases = sessionAliases(entry);
+    for (const [alias, live] of [...aliases.entries()]) {
+      if (live === sess || alias === sess) aliases.delete(alias);
+    }
+    sessionDomains(entry).delete(targetId);
+    return sess || null;
+  }
+
+  /** Remember domain-state commands per target so a re-attach can replay them. */
+  _recordDomainState(entry, sessionId, method, params) {
+    const isDisable = /\.disable$/.test(method);
+    if (!DOMAIN_STATE_RE.test(method) && !isDisable) return;
+    const targetId = entry.extSessionToTarget.get(this._extSession(entry, sessionId));
+    if (!targetId) return;
+    const domains = sessionDomains(entry);
+    let state = domains.get(targetId);
+    if (!state) {
+      state = new Map();
+      domains.set(targetId, state);
+    }
+    if (isDisable) state.delete(method.replace(/\.disable$/, ".enable"));
+    else state.set(method, params || {});
+  }
+
+  /**
+   * The extension lost the session `deadExt` for `targetId` (-32001). Attach
+   * the target again, alias every client-facing id that pointed at the dead
+   * session to the new one, and replay the recorded domain state. Concurrent
+   * failures on the same target share one re-attach.
+   */
+  _reestablishSession(entry, targetId, deadExt) {
+    if (!entry.reattaching) entry.reattaching = new Map();
+    const inflight = entry.reattaching.get(targetId);
+    if (inflight) return inflight;
+    if (entry.sessionForTarget.get(targetId) !== deadExt) return Promise.resolve(entry.sessionForTarget.get(targetId) || null);
+    const domains = new Map(sessionDomains(entry).get(targetId) || []);
+    entry.sessionForTarget.delete(targetId);
+    entry.extSessionToTarget.delete(deadExt);
+    const forgetClients = () => {
+      this._dropEntrySession(entry, targetId);
+      for (const c of entry.clients.values()) if (c.sessionForTarget) c.sessionForTarget.delete(targetId);
+    };
+    const run = (async () => {
+      const target = entry.tabs.find((t) => t.targetId === targetId);
+      if (!target || !this._canSend(entry)) {
+        forgetClients();
+        return null;
+      }
+      const { sessionId: fresh, reason } = await this._ensureTargetSession(entry, target);
+      if (!fresh) {
+        log(`re-attach of target ${targetId} after a lost session failed: ${reason || "unknown"}`);
+        forgetClients();
+        return null;
+      }
+      const aliases = sessionAliases(entry);
+      for (const [alias, live] of [...aliases.entries()]) {
+        if (live === deadExt) aliases.set(alias, fresh);
+      }
+      if (deadExt !== fresh) aliases.set(deadExt, fresh);
+      if (domains.size) sessionDomains(entry).set(targetId, domains);
+      for (const [method, params] of domains) {
+        this.sendCdpCommand(entry.name, { method, params, sessionId: fresh, timeoutMs: GATEWAY_WAIT_MS })
+          .catch((e) => log(`replay ${method} on re-attached ${targetId} failed: ${e?.message || e}`));
+      }
+      log(`re-established lost session for target ${targetId} (${deadExt} → ${fresh})`);
+      return fresh;
+    })().finally(() => entry.reattaching.delete(targetId));
+    entry.reattaching.set(targetId, run);
+    return run;
   }
 
   /**
@@ -1599,8 +2061,7 @@ export class RelayServer {
     if (existing) return Promise.resolve({ sessionId: existing, reason: null });
 
     return new Promise((resolve) => {
-      const globalId = this._nextCommandId++;
-      this._pendingCommands.set(globalId, { clientId: null, marker: "attach", entryName: entry.name, targetId, resolve });
+      const globalId = this._trackPending(entry, { clientId: null, marker: "attach", targetId, resolve });
       sendJson(entry.ws, {
         id: globalId,
         method: "Target.attachToTarget",
@@ -1684,25 +2145,50 @@ export class RelayServer {
     return { found: true, attached: true, backend: entry.name };
   }
 
+  /**
+   * A client detaches its session. The extension session is shared by every
+   * gateway client attached to the target, so only the LAST holder's detach
+   * is forwarded (and only then are the entry-level maps cleared); an earlier
+   * detach just drops that client's reference. Forwarding every detach made
+   * the extension unmap the shared session while the server kept routing the
+   * other clients' commands to the dead id.
+   */
   async _handleDetachFromTarget(entry, client, id, params) {
     const sessionId = params.sessionId;
-    const targetId = params.targetId || (sessionId ? this._targetIdForSession(entry, sessionId) : null);
-    if (targetId && client.sessionForTarget) client.sessionForTarget.delete(targetId);
-    const detachSession = sessionId || (targetId ? entry.sessionForTarget.get(targetId) : null);
-    this._sendExtensionCommand(entry, {
-      id,
-      method: "Target.detachFromTarget",
-      params: detachSession ? { sessionId: detachSession } : { targetId: targetId || "" },
-      sessionId: undefined
-    }, client.id);
-    if (sessionId) {
-      this._emitToClient(client, { method: "Target.detachedFromTarget", params: { sessionId } });
+    const sessions = clientSessions(client);
+    let targetId = params.targetId || null;
+    if (!targetId && sessionId) {
+      for (const [tid, sid] of sessions) {
+        if (sid === sessionId) { targetId = tid; break; }
+      }
+      if (!targetId) targetId = this._targetIdForSession(entry, sessionId);
+    }
+    const clientSession = targetId ? sessions.get(targetId) : null;
+    if (targetId) sessions.delete(targetId);
+    const lastHolder = targetId ? this._sessionHolders(entry, targetId) === 0 : false;
+    const extSession = lastHolder ? this._dropEntrySession(entry, targetId) : null;
+    if (extSession) {
+      if (!entry.expectedDetach) entry.expectedDetach = new Set();
+      entry.expectedDetach.add(targetId);
+      this._sendExtensionCommand(entry, {
+        id,
+        method: "Target.detachFromTarget",
+        params: { sessionId: extSession },
+        sessionId: undefined
+      }, client.id);
+    } else {
+      this._reply(client, id, {});
+    }
+    const detached = clientSession || sessionId;
+    if (detached) {
+      this._emitToClient(client, { method: "Target.detachedFromTarget", params: { sessionId: detached, ...(targetId ? { targetId } : {}) } });
     }
   }
 
   _targetIdForSession(entry, sessionId) {
+    const live = this._extSession(entry, sessionId);
     for (const [targetId, sid] of entry.sessionForTarget) {
-      if (sid === sessionId) return targetId;
+      if (sid === live) return targetId;
     }
     return null;
   }
@@ -1754,6 +2240,12 @@ export class RelayServer {
     const pending = this._pendingCommands.get(msg.id);
     if (!pending) {
       log(`[relay] cdp_response WITH NO PENDING for id=${msg.id} (method=${msg.method || "?"}) result=${JSON.stringify(msg.result || msg.error || {}).slice(0, 120)}`);
+      return;
+    }
+    if (pending.owner !== entry) {
+      // Another browser answering a command it was never sent: ignore it and
+      // leave the real owner's pending in place (plan 90 R2).
+      log(`[relay] "${entry.name}" replied to id=${msg.id}, which belongs to "${pending.entryName}" — ignored`);
       return;
     }
     this._pendingCommands.delete(msg.id);
@@ -1836,11 +2328,7 @@ export class RelayServer {
         for (const [k, v] of [...entry.tabIdToTarget.entries()]) {
           if (v === targetId) entry.tabIdToTarget.delete(k);
         }
-        const sess = entry.sessionForTarget.get(targetId);
-        if (sess) {
-          entry.sessionForTarget.delete(targetId);
-          entry.extSessionToTarget.delete(sess);
-        }
+        this._dropEntrySession(entry, targetId);
         for (const c of [...entry.clients.values()]) {
           this._diffTabsForClient(entry, c);
         }
@@ -1848,36 +2336,31 @@ export class RelayServer {
     }
 
     // Stale session recovery: the user closed the debugger banner
-    // (canceled_by_user) or a tab navigated and destroyed the execution
-    // context. The extension already sent "tab_detached" but this in-flight
-    // command still fails with "Tab not attached" / "Cannot find context".
-    // Purge the dead mapping so the *next* _ensureTargetSession re-attaches
-    // (banner reappears) instead of replaying the dead sessionId forever.
-    if (msg.error && typeof msg.error.message === "string") {
+    // (canceled_by_user) or closed the tab. The extension already sent
+    // "tab_detached" but this in-flight command still fails with "Tab not
+    // attached". Purge the dead mapping so the *next* _ensureTargetSession
+    // re-attaches (banner reappears) instead of replaying the dead sessionId
+    // forever. A destroyed execution context is not a dead session — see
+    // isDeadSessionError.
+    const sentSession = pending.extSessionId || pending.sessionId || null;
+    if (msg.error && sentSession && isUnknownSessionError(msg.error)) {
+      // The extension no longer knows this session (-32001). Re-attach the
+      // target and alias the client's id to the new session, so the client's
+      // next command lands; this command itself still fails (it never ran).
+      const tid = entry.extSessionToTarget.get(sentSession) || null;
+      if (tid) void this._reestablishSession(entry, tid, sentSession);
+    } else if (msg.error && typeof msg.error.message === "string") {
       const emsg = msg.error.message;
-      const isStale = emsg.includes("Tab not attached") || emsg.includes("No target found") || emsg.includes("Target closed") || emsg.includes("Cannot find context") || emsg.includes("Execution context was destroyed") || emsg.includes("Session closed");
-      if (isStale) {
+      if (isDeadSessionError(msg.error)) {
         let tid = pending.targetId || null;
-        if (!tid && pending.sessionId) tid = entry.extSessionToTarget.get(pending.sessionId) || null;
+        if (!tid && sentSession) tid = entry.extSessionToTarget.get(sentSession) || null;
         if (!tid && pending.params && pending.params.targetId) tid = String(pending.params.targetId);
-        if (tid) {
-          const sess = entry.sessionForTarget.get(tid);
-          if (sess) {
-            entry.sessionForTarget.delete(tid);
-            entry.extSessionToTarget.delete(sess);
-            for (const c of entry.clients.values()) {
-              if (c.sessionForTarget) c.sessionForTarget.delete(tid);
-            }
-            log(`cleared stale session for target ${tid} after "${emsg.slice(0, 80)}"`);
+        if (tid && entry.sessionForTarget.has(tid)) {
+          this._dropEntrySession(entry, tid);
+          for (const c of entry.clients.values()) {
+            if (c.sessionForTarget) c.sessionForTarget.delete(tid);
           }
-        } else if (pending.sessionId) {
-          const t = entry.extSessionToTarget.get(pending.sessionId);
-          if (t) {
-            entry.sessionForTarget.delete(t);
-            entry.extSessionToTarget.delete(pending.sessionId);
-            for (const c of entry.clients.values()) if (c.sessionForTarget) c.sessionForTarget.delete(t);
-            log(`cleared stale session ${pending.sessionId} → ${t} after "${emsg.slice(0, 80)}"`);
-          }
+          log(`cleared stale session for target ${tid} after "${emsg.slice(0, 80)}"`);
         }
       }
     }
@@ -1915,8 +2398,10 @@ export class RelayServer {
     // command — the extension's echo wins; the gateway's record backstops it
     // for extensions that reply without echoing (CDP clients drop replies
     // whose id resolves to a session but which arrive session-less).
-    if (msg.sessionId) reply.sessionId = msg.sessionId;
-    else if (pending.sessionId) reply.sessionId = pending.sessionId;
+    // The client's own id wins over the extension's echo: after a re-attach
+    // the extension echoes the NEW session, which the client never saw.
+    if (pending.sessionId) reply.sessionId = pending.sessionId;
+    else if (msg.sessionId) reply.sessionId = msg.sessionId;
     sendJson(client.ws, reply);
     if (pending.method === "Target.closeTarget") {
       log(`[relay] replied closeTarget id=${pending.id} to client ${pending.clientId}`);
@@ -1930,8 +2415,8 @@ export class RelayServer {
     if (msg.method === "Target.attachedToTarget" || msg.method === "Target.detachedFromTarget") return;
 
     let targetId = null;
-    if (msg.sessionId && entry.extSessionToTarget.has(msg.sessionId)) {
-      targetId = entry.extSessionToTarget.get(msg.sessionId);
+    if (msg.sessionId) {
+      targetId = entry.extSessionToTarget.get(msg.sessionId) || entry.extSessionToTarget.get(this._extSession(entry, msg.sessionId)) || null;
     }
     if (!targetId && msg.tabId != null && entry.tabIdToTarget.has(String(msg.tabId))) {
       targetId = entry.tabIdToTarget.get(String(msg.tabId));
@@ -1974,6 +2459,7 @@ export class RelayServer {
       log(`extension "${name}" PIN expired`);
       pairing.close(RelayCloseCode.PIN_REJECTED, "PIN expired");
     }
+    this._pinThrottle.sweep();
   }
 
   /**
@@ -2020,20 +2506,13 @@ export class RelayServer {
       }
     }
 
-    const globalId = this._nextCommandId++;
+    if (sessionId) sessionId = this._extSession(entry, sessionId);
     const deadline = timeoutMs || GATEWAY_WAIT_MS;
     return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this._pendingCommands.has(globalId)) {
-          this._pendingCommands.delete(globalId);
-          reject(new Error(`CDP command ${method} timed out after ${deadline}ms`));
-        }
-      }, deadline);
-      this._pendingCommands.set(globalId, {
+      let timer = null;
+      const globalId = this._trackPending(entry, {
         clientId: null,
-        id: globalId,
         marker: "sendCommand",
-        entryName: entry.name,
         sessionId,
         method,
         params: params || {},
@@ -2047,6 +2526,13 @@ export class RelayServer {
           reject(error);
         }
       });
+      this._pendingCommands.get(globalId).id = globalId;
+      timer = setTimeout(() => {
+        if (this._pendingCommands.has(globalId)) {
+          this._pendingCommands.delete(globalId);
+          reject(new Error(`CDP command ${method} timed out after ${deadline}ms`));
+        }
+      }, deadline);
       const msg = { id: globalId, method, params: params || {} };
       if (sessionId) msg.sessionId = sessionId;
       sendJson(entry.ws, msg);
@@ -2062,6 +2548,8 @@ export class RelayServer {
         // Clear relay-side session maps so next attach is fresh
         entry.sessionForTarget.clear();
         entry.extSessionToTarget.clear();
+        sessionAliases(entry).clear();
+        sessionDomains(entry).clear();
         for (const client of entry.clients.values()) {
           if (client.sessionForTarget) client.sessionForTarget.clear();
           if (client.tabs) client.tabs.clear();

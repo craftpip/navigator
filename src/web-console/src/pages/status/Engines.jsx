@@ -5,6 +5,14 @@ import { Panel, Empty, Dot, Pill, Spinner } from "../../components/ui.jsx";
 
 export function Engines({ config, health, stats, reload }) {
   const [resetStatus, setResetStatus] = useState(null);
+  // Engines whose scheduler details are open. Closed by default: the one-line
+  // summary answers "is it working?"; the nine ordering factors are for tuning.
+  const [open, setOpen] = useState(() => new Set());
+  const toggleOpen = (id) => setOpen((current) => {
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
   const resetEngine = async (engine) => {
     setResetStatus({ engine, text: "resetting..." });
     try {
@@ -69,6 +77,9 @@ export function Engines({ config, health, stats, reload }) {
         <button className="button small engine-reset-all" onClick={() => resetEngine("all")} disabled={resetStatus?.engine === "all" && resetStatus.text === "resetting..."}>{resetStatus?.engine === "all" ? <><Spinner small /> {resetStatus.text}</> : "reset all"}</button>
       </div>
       <div className="engine-grid">
+        <div className="engine-row engine-head" aria-hidden="true">
+          <span>#</span><span>Route</span><span>Type</span><span className="num">Score</span><span className="num">Latency</span><span className="num">24h</span><span className="num">Results</span><span />
+        </div>
         {engines.map((engine, index) => {
           const circuit = circuits.get(engine.id);
           const stat = attempts[engine.id] || {};
@@ -105,33 +116,41 @@ export function Engines({ config, health, stats, reload }) {
               key={engine.id}
               title={errMsg || ""}
             >
-              <Dot tone={tone === "ok" ? "" : tone} />
-              <div className="engine-main">
-                <div className="engine-name">
-                   <span className="queue-position">{profile.rank || index + 1}</span>
-                   {engine.id}
-                   <Pill tone={tone}>{route}</Pill>
-                  <button className="button small engine-reset" onClick={() => resetEngine(engine.id)} disabled={resetStatus?.engine === engine.id && resetStatus.text === "resetting..."}>{resetStatus?.engine === engine.id ? <><Spinner small /> {resetStatus.text}</> : "reset"}</button>
-                </div>
-                <div className="engine-inline-meta"><span className="feed-backend">{(engine.pool === "shared" ? "engine" : engine.pool) || "api"}</span> · {role}</div>
-                <div className="ordering-factors">
-                  <span title="Scheduler eligibility state — ready means the route can be dispatched right now"><b>{schedulerState.replace("_", " ")}</b> eligibility</span>
-                  <span title="Composite score: success rate, result yield, recent stability, failure recency, recovery, and response latency"><b>{Number(profile.score || 0).toFixed(3)}</b> score</span>
-                  <span title="Median response time from recent successful searches"><b>{profile.medianLatencyMs ? formatMs(profile.medianLatencyMs) : "unmeasured"}</b> latency</span>
-                  <span className={profile.consecutiveFailures ? "score-error" : ""} title="Consecutive failed attempts since the last success"><b>{profile.consecutiveFailures || 0}</b> failure streak</span>
-                  <span title="The persisted minimum interval between automatic calls"><b>{formatCountdown(profile.minIntervalMs || 0)}</b> min interval</span>
-                  <span title="Time until this route becomes eligible for automatic selection"><b>{profile.remainingMs ? formatCountdown(profile.remainingMs) : "now"}</b> next eligible</span>
-                  {schedulerState === "cooling_down" && <span className="score-error" title="Time remaining before this cooling-down route can retry"><b>{formatCountdown(profile.remainingMs)}</b> retry wait</span>}
-                  <span title="Attempt tallies: ok = returned results, fail = errored or zero results, skip = never tried (e.g. circuit open)"><b>{stat.ok || 0}/{stat.fail || 0}/{stat.skip || 0}</b> ok/fail/skip</span>
-                  <span title={attempted ? `${pct}% success rate over the last 24 hours` : "No search attempts recorded in the last 24 hours"}><b>{attempted ? `${pct}%` : "-"}</b> · 24h</span>
-                </div>
-                {errMsg && schedulerState !== "ready" && (
-                  <div className="engine-route-error" title={errMsg}>{errMsg}</div>
-                )}
+              <span className="queue-position">{profile.rank || index + 1}</span>
+              <div className="engine-name">
+                <Dot tone={tone === "ok" ? "" : tone} />
+                <span className="engine-id">{engine.id}</span>
+                <Pill tone={tone}>{route}</Pill>
               </div>
-              <div className="engine-stats">
-                <b>{stat.results || 0}</b> results
-              </div>
+              <span className="engine-col engine-kind"><span className="feed-backend">{(engine.pool === "shared" ? "engine" : engine.pool) || "api"}</span> · {role}</span>
+              <span className="engine-col num">{Number(profile.score || 0).toFixed(2)}</span>
+              <span className="engine-col num">{profile.medianLatencyMs ? formatMs(profile.medianLatencyMs) : "–"}</span>
+              <span className="engine-col num" title={attempted ? `${pct}% success rate over the last 24 hours` : "No search attempts in the last 24 hours"}>{attempted ? `${pct}%` : "–"}</span>
+              <span className="engine-col num engine-results">{stat.results || 0}</span>
+              <span className="engine-col engine-actions">
+                <button
+                  type="button"
+                  className="engine-details-toggle"
+                  aria-expanded={open.has(engine.id)}
+                  onClick={() => toggleOpen(engine.id)}
+                >
+                  {open.has(engine.id) ? "hide" : "details"}
+                </button>
+                <button className="button small engine-reset" onClick={() => resetEngine(engine.id)} disabled={resetStatus?.engine === engine.id && resetStatus.text === "resetting..."}>{resetStatus?.engine === engine.id ? <><Spinner small /> {resetStatus.text}</> : "reset"}</button>
+              </span>
+              {open.has(engine.id) && <div className="ordering-factors engine-span">
+                <span title="Scheduler eligibility state — ready means the route can be dispatched right now"><b>{schedulerState.replace("_", " ")}</b> eligibility</span>
+                <span title="Composite score: success rate, result yield, recent stability, failure recency, recovery, and response latency"><b>{Number(profile.score || 0).toFixed(3)}</b> score</span>
+                <span title="Median response time from recent successful searches"><b>{profile.medianLatencyMs ? formatMs(profile.medianLatencyMs) : "unmeasured"}</b> latency</span>
+                <span className={profile.consecutiveFailures ? "score-error" : ""} title="Consecutive failed attempts since the last success"><b>{profile.consecutiveFailures || 0}</b> failure streak</span>
+                <span title="The persisted minimum interval between automatic calls"><b>{formatCountdown(profile.minIntervalMs || 0)}</b> min interval</span>
+                <span title="Time until this route becomes eligible for automatic selection"><b>{profile.remainingMs ? formatCountdown(profile.remainingMs) : "now"}</b> next eligible</span>
+                {schedulerState === "cooling_down" && <span className="score-error" title="Time remaining before this cooling-down route can retry"><b>{formatCountdown(profile.remainingMs)}</b> retry wait</span>}
+                <span title="Attempt tallies: ok = returned results, fail = errored or zero results, skip = never tried (e.g. circuit open)"><b>{stat.ok || 0}/{stat.fail || 0}/{stat.skip || 0}</b> ok/fail/skip</span>
+              </div>}
+              {errMsg && schedulerState !== "ready" && (
+                <div className="engine-route-error engine-span" title={errMsg}>{errMsg}</div>
+              )}
             </div>
           );
         })}

@@ -11,23 +11,30 @@ var TabIsolation = (function() {
     return typeof chrome.tabs.hide === 'function';
   }
 
-  function isolate(tabId) {
+  /**
+   * Firefox declares tabs.hide/show as promise-only (schema `async: true`, no
+   * callback parameter): passing a callback makes the call throw synchronously
+   * ("Incorrect argument types for tabs.hide"), which used to abort the
+   * Target.createTarget that triggered it. Hiding is cosmetic, so a failure is
+   * logged and never propagates.
+   */
+  function _setHidden(method, tabId) {
     if (!hasHideSupport()) return;
-    chrome.tabs.hide([tabId], function() {
-      if (chrome.runtime.lastError) {
-        Logger.warn('[TabIsolation] hide failed:', tabId, chrome.runtime.lastError.message);
+    try {
+      var pending = chrome.tabs[method]([tabId]);
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(function(err) {
+          Logger.warn('[TabIsolation] ' + method + ' failed:', tabId, err && err.message);
+        });
       }
-    });
+    } catch (err) {
+      Logger.warn('[TabIsolation] ' + method + ' failed:', tabId, err && err.message);
+    }
   }
 
-  function unisolate(tabId) {
-    if (!hasHideSupport()) return;
-    chrome.tabs.show([tabId], function() {
-      if (chrome.runtime.lastError) {
-        Logger.warn('[TabIsolation] show failed:', tabId, chrome.runtime.lastError.message);
-      }
-    });
-  }
+  function isolate(tabId) { _setHidden('hide', tabId); }
+
+  function unisolate(tabId) { _setHidden('show', tabId); }
 
   return {
     NAVIGATOR_PREFIX: NAVIGATOR_PREFIX,

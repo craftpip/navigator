@@ -240,6 +240,14 @@ export function validatePostProcessorModels(value) {
   return { valid: true, models };
 }
 
+/**
+ * What BROWSERS means when it is unset: the built-in Chromium only. The one
+ * source for startup (parseBrowsersEnv), the console's reset, and an external
+ * .env edit that removes the line (plan 90 S3 — that path used to apply the
+ * schema's cloakbrowser-first example instead).
+ */
+export const DEFAULT_BROWSERS_JSON = '[{"name":"chromium","role":["default"]}]';
+
 export function parseBrowsersEnv(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === "") {
     console.warn(
@@ -535,6 +543,13 @@ export async function loadConfig() {
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
     mcpApiPort: parseNumber(process.env.MCP_API_PORT || process.env.HEALTH_PORT, 1994),
     mcpApiHost: process.env.MCP_API_HOST || "http://localhost",
+    // ENABLE_HTTP_HEALTH only decides whether the HTTP listener starts when
+    // nothing else (HTTP MCP, relay browsers) needs it. Whenever the listener
+    // runs, /health and /stats are served — the console, the relay extensions'
+    // reachability probe and ./navigator.js all depend on them, and the flag
+    // defaults off, so gating the routes on it would break every default
+    // deployment (plan 85 fix 9). Secrets in /health are redacted for
+    // unauthenticated callers instead.
     enableHttpHealth: parseBoolean(process.env.ENABLE_HTTP_HEALTH, false),
     enableHttpMcp: parseBoolean(process.env.ENABLE_HTTP_MCP, true),
     // K1: MCP API keys are NOT part of the env-loaded config. The api_keys

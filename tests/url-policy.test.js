@@ -32,3 +32,45 @@ describe("url-policy: file:// is blocked", () => {
     expect(assertAllowedCdpParams(undefined)).toBeUndefined();
   });
 });
+
+import { assertAllowedCdpCommand, inspectCdpClientFrame } from "../src/url-policy.js";
+
+describe("url-policy: raw CDP command policy (plan 84 §2)", () => {
+  it("recurses into nested params and url arrays", () => {
+    expect(() => assertAllowedCdpCommand("Fetch.continueRequest", { requestId: "1", nested: { deeper: { url: "file:///etc/passwd" } } })).toThrow(/params\.nested\.deeper\.url/);
+    expect(() => assertAllowedCdpCommand("X.y", { urls: ["https://a.b", "file:///x"] })).toThrow(/params\.urls\[1\]/);
+    expect(() => assertAllowedCdpCommand("X.y", { list: [{ documentURL: "file:///x" }] })).toThrow(/documentURL/);
+    expect(assertAllowedCdpCommand("Runtime.evaluate", { expression: "'file:///x'" })).toBeTruthy();
+  });
+
+  it("inspects the command nested in Target.sendMessageToTarget", () => {
+    const message = JSON.stringify({ id: 1, method: "Page.navigate", params: { url: "file:///app/.env" } });
+    expect(() => assertAllowedCdpCommand("Target.sendMessageToTarget", { sessionId: "s", message })).toThrow(/file:\/\/ URLs are blocked/);
+    const upload = JSON.stringify({ id: 2, method: "DOM.setFileInputFiles", params: { files: ["/app/.env"], nodeId: 1 } });
+    expect(() => assertAllowedCdpCommand("Target.sendMessageToTarget", { message: upload })).toThrow(/DOM\.setFileInputFiles is blocked/);
+    expect(() => assertAllowedCdpCommand("Target.sendMessageToTarget", { message: "{not json" })).toThrow(/cannot be inspected/);
+    expect(assertAllowedCdpCommand("Target.sendMessageToTarget", { message: JSON.stringify({ id: 3, method: "Page.navigate", params: { url: "https://a.b" } }) })).toBeTruthy();
+  });
+
+  it("blocks host-file methods, allows their harmless forms, honors ALLOW_FILE_URLS=1", () => {
+    expect(() => assertAllowedCdpCommand("DOM.setFileInputFiles", { files: ["/etc/passwd"], nodeId: 3 })).toThrow(/blocked/);
+    expect(assertAllowedCdpCommand("DOM.setFileInputFiles", { files: [], nodeId: 3 })).toBeTruthy();
+    expect(() => assertAllowedCdpCommand("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: "/app" })).toThrow(/downloadPath|path on the browser host/);
+    expect(() => assertAllowedCdpCommand("Page.setDownloadBehavior", { behavior: "allow", downloadPath: "/tmp" })).toThrow(/blocked/);
+    expect(assertAllowedCdpCommand("Browser.setDownloadBehavior", { behavior: "deny" })).toBeTruthy();
+    expect(() => assertAllowedCdpCommand("Input.dispatchDragEvent", { type: "drop", x: 1, y: 1, data: { items: [], files: ["/etc/passwd"], dragOperationsMask: 1 } })).toThrow(/blocked/);
+    expect(() => assertAllowedCdpCommand("Extensions.loadUnpacked", { path: "/x" })).toThrow(/blocked/);
+    expect(() => assertAllowedCdpCommand("Target.exposeDevToolsProtocol", { targetId: "t" })).toThrow(/blocked/);
+    expect(() => assertAllowedCdpCommand("DOM.getFileInfo", { objectId: "o" })).toThrow(/blocked/);
+    expect(assertAllowedCdpCommand("DOM.setFileInputFiles", { files: ["/x"] }, { ALLOW_FILE_URLS: "1" })).toBeTruthy();
+  });
+
+  it("inspectCdpClientFrame forwards allowed frames and answers blocked ones with a CDP error", () => {
+    expect(inspectCdpClientFrame(JSON.stringify({ id: 1, method: "Page.navigate", params: { url: "https://a.b" } }))).toEqual({ forward: true });
+    const blocked = inspectCdpClientFrame(Buffer.from(JSON.stringify({ id: 7, sessionId: "S", method: "Page.navigate", params: { url: "file:///app/.env" } })));
+    expect(blocked.forward).toBe(false);
+    expect(JSON.parse(blocked.reply)).toMatchObject({ id: 7, sessionId: "S", error: { code: -32000 } });
+    expect(inspectCdpClientFrame("not json").forward).toBe(false);
+    expect(inspectCdpClientFrame("[1]").forward).toBe(false);
+  });
+});

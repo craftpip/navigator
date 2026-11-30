@@ -1545,5 +1545,283 @@ for (const [code, label] of [[4007, 'hello timeout'], [4008, 'protocol error']])
     env.ConnectionManager.isIdle() && env.State.getWs() === null);
 }
 
+// ---------------------------------------------------------------- plan 86 regressions
+
+/** Env with an OPEN relay socket whose outbound frames land in ws._sent. */
+function envWithWs() {
+  const env = buildEnv();
+  loadExtension(env);
+  const ws = new env.WebSocket('ws://relay');
+  ws.readyState = FakeWebSocket.OPEN;
+  env.State.setWs(ws);
+  return [env, ws];
+}
+
+// 50. Unknown/stale sessionId -> CDP -32001, never the current tab.
+{
+  const [env, ws] = envWithWs();
+  const calls = [];
+  env.chrome.debugger.sendCommand = (target, method) => { calls.push({ target, method }); return Promise.resolve({ ok: method }); };
+  env.State.addAttachedTab(1);
+  env.State.addAttachedTab(2);
+  env.State.getState().sessionIdToTabId.set('s-known', 2);
+  env.State.setCurrentTabId(1);
+
+  const bad = await env.routeCDPCommand({ id: 501, method: 'Input.insertText', params: { text: 'x' }, sessionId: 's-stale' });
+  test('50a. unknown sessionId -> -32001 "Session with given id not found"', () =>
+    bad.error && bad.error.code === -32001 && bad.error.message === 'Session with given id not found');
+  test('50b. ...and nothing ran on the current tab', () => calls.length === 0);
+  const wire = ws._sent.find((m) => m.id === 501);
+  test('50c. the -32001 code reaches the wire (not flattened to -32000)', () =>
+    !!wire && wire.error && wire.error.code === -32001 && wire.sessionId === 's-stale');
+
+  const good = await env.routeCDPCommand({ id: 502, method: 'Runtime.evaluate', params: {}, sessionId: 's-known' });
+  test('50d. a known sessionId runs on ITS tab', () =>
+    good.result && good.result.ok === 'Runtime.evaluate' && calls.length === 1 && calls[0].target.tabId === 2);
+
+  await env.routeCDPCommand({ id: 503, method: 'Runtime.evaluate', params: {}, sessionId: null });
+  test('50e. no sessionId keeps the existing meaning (current tab)', () => calls.length === 2 && calls[1].target.tabId === 1);
+
+  await env.routeCDPCommand({ id: 504, method: 'Runtime.evaluate', params: {}, sessionId: 'browser-session' });
+  test('50f. the browser pseudo-session is not "unknown" (current tab, as before)', () =>
+    calls.length === 3 && calls[2].target.tabId === 1);
+}
+
+// 51. Target.detachFromTarget releases chrome.debugger when the tab's last
+//     session goes (the old guard was inverted, so it never detached).
+{
+  const [env, ws] = envWithWs();
+  const detaches = [];
+  env.chrome.debugger.detach = (target, cb) => { detaches.push(target.tabId); cb && cb(); };
+  const a = await env.routeCDPCommand({ id: 511, method: 'Target.attachToTarget', params: { targetId: '1' }, sessionId: null });
+  const b = await env.routeCDPCommand({ id: 512, method: 'Target.attachToTarget', params: { targetId: '1' }, sessionId: null });
+  const sa = a.result.sessionId, sb = b.result.sessionId;
+
+  await env.routeCDPCommand({ id: 513, method: 'Target.detachFromTarget', params: { sessionId: sa }, sessionId: null });
+  test('51a. detaching one of two sessions on a tab keeps the debugger attached', () =>
+    detaches.length === 0 && env.State.isTabAttached(1) && env.State.getSessionTabId(sb) === 1);
+
+  const r = await env.routeCDPCommand({ id: 514, method: 'Target.detachFromTarget', params: { sessionId: sb }, sessionId: null });
+  test('51b. detaching the last session calls chrome.debugger.detach', () =>
+    detaches.length === 1 && detaches[0] === 1 && !env.State.isTabAttached(1) && r.result && !r.error);
+  test('51c. ...and tells the relay (tab_detached) so it drops the dead session', () =>
+    ws._sent.some((m) => m.type === 'tab_detached' && m.tabId === 1));
+
+  const r2 = await env.routeCDPCommand({ id: 515, method: 'Target.detachFromTarget', params: { sessionId: 'nope' }, sessionId: null });
+  test('51d. detaching an unknown session is an idempotent no-op {}', () => r2.result && !r2.error && detaches.length === 1);
+
+  const c = await env.routeCDPCommand({ id: 516, method: 'Target.attachToTarget', params: { targetId: '1' }, sessionId: null });
+  await env.routeCDPCommand({ id: 517, method: 'Target.detachFromTarget', params: { targetId: '1' }, sessionId: null });
+  test('51e. detach by targetId (no sessionId) drops that target\'s sessions', () =>
+    !!c.result.sessionId && env.State.getSessionTabId(c.result.sessionId) === null && detaches.length === 2);
+}
+
+// 52. Session tokens bound to the server; migration; no plaintext downgrade.
+{
+  const env = buildEnv();
+  loadExtension(env);
+  const K = env.Config.serverKey;
+  test('52a. serverKey normalization', () =>
+    K('WSS://Relay.Example:1994/relay') === 'relay.example:1994' &&
+    K('ws://relay.example:1994') === 'relay.example:1994' &&
+    K('https://relay.example:1994/') === 'relay.example:1994' &&
+    K('10.69.1.164') === '10.69.1.164:1994' &&
+    K('10.69.1.164:1994/relay') === '10.69.1.164:1994' &&
+    K('ws://relay') === 'relay:80' && K('wss://relay') === 'relay:443' &&
+    K('[::1]:7') === '[::1]:7' && K('') === '');
+}
+{
+  // Existing paired install: legacy single key + saved URL -> silent reconnect.
+  const env = buildEnv();
+  loadExtension(env);
+  env.chrome._storage.set('serverUrl', 'ws://relay');
+  env.chrome._storage.set('sessionToken', 'tok-legacy');
+  env.ConnectionManager.connect();
+  await sleep(40);
+  const ws = env.State.getWs();
+  const hello = ws && ws._sent.find((m) => m.type === 'navigator-hello');
+  test('52b. legacy sessionToken migrates to the saved server and is presented (no re-PIN)', () =>
+    !!hello && hello.sessionToken === 'tok-legacy');
+  test('52c. ...stored under sessionTokens[serverKey], legacy key removed', () => {
+    const map = env.chrome._storage.get('sessionTokens') || {};
+    return map['relay:80'] === 'tok-legacy' && !env.chrome._storage.has('sessionToken');
+  });
+  env.ConnectionManager.disconnect();
+}
+{
+  // A legacy token with no saved server cannot be bound -> dropped.
+  const env = buildEnv();
+  loadExtension(env);
+  env.chrome._storage.set('sessionToken', 'tok-orphan');
+  const t = await new Promise((res) => env.Config.getSessionTokenFor('ws://anything', res));
+  test('52d. a legacy token with no saved URL is dropped, not bound to the next server', () =>
+    t === null && !env.chrome._storage.has('sessionToken') &&
+    Object.keys(env.chrome._storage.get('sessionTokens') || {}).length === 0);
+}
+{
+  // Token for server A is never sent to server B.
+  const env = buildEnv();
+  loadExtension(env);
+  env.chrome._storage.set('sessionTokens', { 'relay-a:1994': 'tok-a' });
+  env.chrome._storage.set('serverUrl', 'ws://relay-b:1994');
+  env.ConnectionManager.connect();
+  await sleep(40);
+  const ws = env.State.getWs();
+  const hello = ws && ws._sent.find((m) => m.type === 'navigator-hello');
+  test('52e. switching servers does not leak the other server\'s token', () =>
+    !!hello && !('sessionToken' in hello));
+  // B pairs -> token saved under B only; A untouched.
+  const server = new FakeWebSocket('ws://relay-b'); server.readyState = FakeWebSocket.OPEN;
+  server.other = ws; ws.other = server;
+  server.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-b' }));
+  await sleep(30);
+  const map = env.chrome._storage.get('sessionTokens');
+  test('52f. connected saves the token under the dialed server only', () =>
+    map['relay-b:1994'] === 'tok-b' && map['relay-a:1994'] === 'tok-a');
+  // 4001 from B clears only B.
+  ws.close(4001, 'bad token');
+  await sleep(30);
+  const map2 = env.chrome._storage.get('sessionTokens');
+  test('52g. 4001 clears only that server\'s token', () =>
+    !map2['relay-b:1994'] && map2['relay-a:1994'] === 'tok-a');
+  env.ConnectionManager.disconnect();
+}
+{
+  const env = buildEnv();
+  loadExtension(env);
+  const B = env.ConnectionManager.buildCandidateUrls;
+  const j = (a) => JSON.stringify(a);
+  test('52h. explicit wss:// / https:// never fall back to plaintext', () =>
+    j(B('wss://h:1994/relay')) === j(['wss://h:1994/relay']) &&
+    j(B('https://h:1994')) === j(['https://h:1994/relay']));
+  test('52i. explicit ws:// may still upgrade; bare host tries wss then ws', () =>
+    j(B('ws://h:1994')) === j(['ws://h:1994/relay', 'wss://h:1994/relay']) &&
+    j(B('h')) === j(['wss://h:1994/relay', 'ws://h:1994/relay']));
+  test('52i2. a host named relay.* still gets the /relay path', () =>
+    j(B('wss://relay.example.com')) === j(['wss://relay.example.com/relay']) &&
+    j(B('wss://relay.example.com/relay')) === j(['wss://relay.example.com/relay']));
+  test('52j. a bare host already reached securely tries wss only', () =>
+    j(B('h', true)) === j(['wss://h:1994/relay']));
+
+  // End to end: bare host authenticates over wss -> pinned secure.
+  env.Config.saveServerUrl('h', () => {});
+  env.ConnectionManager.connect();
+  await sleep(40);
+  const ws = env.State.getWs();
+  const server = new FakeWebSocket('wss://h'); server.readyState = FakeWebSocket.OPEN;
+  server.other = ws; ws.other = server;
+  server.send(JSON.stringify({ type: 'connected', sessionToken: 'tok-h' }));
+  await sleep(30);
+  const secure = env.chrome._storage.get('secureServers') || {};
+  test('52k. authenticating over wss pins that server to wss', () =>
+    ws.url === 'wss://h:1994/relay' && secure['h:1994'] === true);
+  env.ConnectionManager.disconnect();
+  env.ConnectionManager.connect();
+  await sleep(20);
+  // Make the secure dial fail: only one candidate means no ws:// retry.
+  const ws2 = env.State.getWs();
+  ws2.onerror && ws2.onerror(new Error('tls'));
+  await sleep(20);
+  const after = env.State.getWs();
+  test('52l. ...so a failed wss dial is not retried over ws://', () =>
+    !after || !/^ws:\/\//.test(after.url));
+  env.ConnectionManager.disconnect();
+}
+
+// 53. Target.getTargets sent directly returns targetInfos (was {}).
+{
+  const env = buildEnv();
+  loadExtension(env);
+  const r = await env.routeCDPCommand({ id: 531, method: 'Target.getTargets', params: {}, sessionId: null });
+  test('53. Target.getTargets -> { targetInfos: [...] }', () =>
+    r.result && Array.isArray(r.result.targetInfos) && r.result.targetInfos.length === 1 &&
+    r.result.targetInfos[0].tabId === 1);
+}
+
+// 54. Specific CDP error codes from chrome.debugger survive to the wire.
+{
+  const [env, ws] = envWithWs();
+  env.State.addAttachedTab(1);
+  env.State.getState().sessionIdToTabId.set('s-1', 1);
+  env.chrome.debugger.sendCommand = () => Promise.reject(new Error('{"code":-32602,"message":"Invalid parameters","data":"x: string expected"}'));
+  await env.routeCDPCommand({ id: 541, method: 'Page.navigate', params: {}, sessionId: 's-1' });
+  const wire = ws._sent.find((m) => m.id === 541);
+  test('54a. chrome.debugger JSON error -> its own code/message/data', () =>
+    !!wire && wire.error.code === -32602 && wire.error.message === 'Invalid parameters' && wire.error.data === 'x: string expected');
+  env.chrome.debugger.sendCommand = () => Promise.reject(new Error('plain failure'));
+  await env.routeCDPCommand({ id: 542, method: 'Page.navigate', params: {}, sessionId: 's-1' });
+  const wire2 = ws._sent.find((m) => m.id === 542);
+  test('54b. a plain Error still maps to -32000', () => !!wire2 && wire2.error.code === -32000 && wire2.error.message === 'plain failure');
+  const sent = [];
+  env.ResponseBuilder.send(7, null, null, { code: -32601, message: 'nope' }, { send: (m) => sent.push(m) });
+  env.ResponseBuilder.send(8, null, null, 'legacy string', { send: (m) => sent.push(m) });
+  test('54c. ResponseBuilder.send accepts an error object (and still a string)', () =>
+    sent[0].error.code === -32601 && sent[1].error.code === -32000 && sent[1].error.message === 'legacy string');
+}
+
+// 55. Debugger events carry the tab's session id (was always null).
+{
+  const [env, ws] = envWithWs();
+  env.State.addAttachedTab(1);
+  env.State.getState().sessionIdToTabId.set('s-old', 1);
+  env.State.getState().sessionIdToTabId.set('s-other-tab', 2);
+  env.DebuggerManager.handleDebuggerEvent({ tabId: 1 }, 'Page.loadEventFired', {});
+  const e1 = ws._sent.filter((m) => m.type === 'cdp_event').pop();
+  env.State.getState().sessionIdToTabId.set('s-new', 1);
+  env.DebuggerManager.handleDebuggerEvent({ tabId: 1 }, 'Page.loadEventFired', {});
+  const e2 = ws._sent.filter((m) => m.type === 'cdp_event').pop();
+  env.State.addAttachedTab(3);
+  env.DebuggerManager.handleDebuggerEvent({ tabId: 3 }, 'Page.loadEventFired', {});
+  const e3 = ws._sent.filter((m) => m.type === 'cdp_event').pop();
+  test('55a. event sessionId = the tab\'s session', () => e1.sessionId === 's-old' && e1.tabId === 1);
+  test('55b. several sessions on a tab -> the most recent one', () => e2.sessionId === 's-new');
+  test('55c. a tab with no session -> null (relay falls back to tabId)', () => e3.sessionId === null);
+}
+
+// 56. Automation tabs are grouped in THEIR OWN window, never moved.
+{
+  const env = buildEnv();
+  loadExtension(env);
+  const rec = { queries: [], groups: [] };
+  env.chrome.tabs.get = (id, cb) => cb({ id, windowId: id === 99 ? 7 : 1 });
+  env.chrome.tabGroups.query = (opts, cb) => { rec.queries.push(opts.windowId); cb(opts.windowId === 1 ? [{ id: 55, title: 'Navigator: x' }] : []); };
+  env.chrome.tabs.group = (opts, cb) => { rec.groups.push(opts); cb && cb(77); };
+  env.Config.saveBrowserName('x', () => {});
+  env.SpecialHandler.addTabToAutomationGroup(99);
+  await sleep(20);
+  test('56a. new tab in window 7 -> group looked up in window 7 (not the first window)', () =>
+    rec.queries.length === 1 && rec.queries[0] === 7);
+  test('56b. a new group is created WITH the tab, pinned to window 7', () =>
+    rec.groups.length === 1 && rec.groups[0].tabIds === 99 && rec.groups[0].createProperties.windowId === 7 && !rec.groups[0].groupId);
+  env.SpecialHandler.addTabToAutomationGroup(2);
+  await sleep(20);
+  test('56c. window 1 reuses its existing navigator group', () =>
+    rec.groups.length === 2 && rec.groups[1].groupId === 55 && rec.groups[1].tabIds === 2);
+}
+
+// 57. Browser.close never closes the user's window.
+{
+  const env = buildEnv();
+  loadExtension(env);
+  const rec = { winRemove: [], tabRemove: [], getCurrent: 0 };
+  env.chrome.windows.getCurrent = (cb) => { rec.getCurrent++; cb && cb({ id: 1 }); return Promise.resolve({ id: 1 }); };
+  env.chrome.windows.remove = (id, cb) => { rec.winRemove.push(id); cb && cb(); };
+  env.chrome.tabs.remove = (id, cb) => { rec.tabRemove.push(id); cb && cb(); };
+  env.State.addAttachedTab(1); // a user tab the agent attached to
+  const r1 = await env.routeCDPCommand({ id: 571, method: 'Browser.close', params: {}, sessionId: null });
+  test('57a. nothing agent-created -> error, no window/tab closed', () =>
+    r1.error && /refused/.test(r1.error.message) && rec.winRemove.length === 0 && rec.tabRemove.length === 0);
+  test('57b. ...but the debugger is released from attached tabs', () => !env.State.isTabAttached(1));
+
+  env.State.addCDPCreatedWindow(500);
+  env.State.addCDPCreatedTab(98);
+  env.State.addCDPCreatedTab(99);
+  const r2 = await env.routeCDPCommand({ id: 572, method: 'Browser.close', params: {}, sessionId: null });
+  test('57c. closes only agent-created windows and tabs', () =>
+    r2.result && !r2.error && rec.winRemove.length === 1 && rec.winRemove[0] === 500 &&
+    rec.tabRemove.indexOf(99) !== -1 && rec.winRemove.indexOf(1) === -1 && rec.getCurrent === 0 &&
+    env.State.getCDPCreatedTabIds().length === 0 && env.State.getCDPCreatedWindows().length === 0);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

@@ -72,7 +72,7 @@ var DebuggerManager = (function() {
       return;
     }
 
-    var sessionId = State.getState().sessionIdToTabId ? findSessionByTabId(tabId) : null;
+    var sessionId = findSessionByTabId(tabId);
 
     ConnectionManager.send({
       type: 'cdp_event',
@@ -99,8 +99,16 @@ var DebuggerManager = (function() {
     ConnectionManager.notify({ type: 'stateUpdate' });
   }
 
+  /**
+   * The session a tab's debugger events are reported under. The session map
+   * is keyed by SESSION id (the old `.get(tabId)` lookup always missed, so
+   * every event went out with sessionId null). Several sessions can share a
+   * tab; the relay fans a target's events out to every client session on
+   * it, so one valid id is enough — the most recently issued one.
+   */
   function findSessionByTabId(tabId) {
-    return State.getState().sessionIdToTabId ? State.getState().sessionIdToTabId.get(tabId) : null;
+    var sessions = State.getSessionsForTab(tabId);
+    return sessions.length ? sessions[sessions.length - 1] : null;
   }
 
   function getActualAttachState(tabId) {
@@ -126,6 +134,7 @@ var DebuggerManager = (function() {
     handleDebuggerEvent: handleDebuggerEvent,
     handleDetach: handleDetach,
     getActualAttachState: getActualAttachState,
+    findSessionByTabId: findSessionByTabId,
     getLastAttachError: getLastAttachError
   };
 })();

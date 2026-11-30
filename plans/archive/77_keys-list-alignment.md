@@ -1,6 +1,6 @@
 # 77 — Keys list row alignment + overflow fixes
 
-## Status: Proposed — 0/4 items done (2026-10-16)
+## Status: Complete — 2026-11-28. Done as part of plan 92 (B2); see `archive/92_console-usability-pass.md`. Actions track is a fixed 140px rather than `auto` (each row is its own grid, so `auto` would size per row and break column alignment with the header).
 
 **Priority:** Normal
 **Created:** 2026-10-16

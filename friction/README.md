@@ -12,6 +12,7 @@ Protocol. New runs append below; start from `RUN-TEMPLATE.md`.
 
 - Run 1 — managed-hint authoring basics (script sandbox, validate-vs-run, cache): friction 1–7.
 - Run 2 — HN article hint `hn-item-v1` (escaping, links, revision): friction 8–11, fixed by plan 63.
+- Run 6 — logged-in Razorpay tab on ChromeLinux: web_fetch opened a duplicate tab and got the user logged out; plan 82.
 
 ## Summary of friction (so far)
 
@@ -376,3 +377,56 @@ SVG matrix → scroll + hard reload → restore + close. No setup mutations.
   (`devtools` format-response, `svg` innerText-centering; plus the
   `modal-dismiss.jsx` file failure from other uncommitted work).
   Zero regressions.
+## Run 6 — read a logged-in page in the user's browser, Razorpay dashboard (2026-11-14, plan 82)
+
+Task attempted (live, as a consumer): "you can't access my Razorpay page from my
+Chrome Linux — debug that". The dashboard was already open and logged in on the
+relay browser `ChromeLinux` (ownership `user`).
+
+**Outcome: the agent logged the user out of Razorpay.** `Target.getTargets` listed
+the tab and `Runtime.evaluate` on it read the logged-in page at once — the task
+was effectively done at call 3. The agent then called
+`web_fetch(urls:[<dashboard url>], browser:"ChromeLinux")`, which opened a **new
+automated tab** and re-navigated (server answered 302 → accounts login), and then
+a second `Target.createTarget` debug tab on the same URL. Razorpay's session
+security (FingerprintJS + server checks) killed the session; every tab, including
+the user's own, was sent to `/user/logout` and the login page. The agent then
+mis-diagnosed it as "session expired" while the user could see it logged in.
+
+### Friction (raw confusion first, one item each, tagged)
+
+- `tool:` — **`web_fetch` cannot read an already-open tab.** It only takes
+  `urls`/`ref_ids` and always opens + navigates a fresh tab, even on a `user`
+  browser where the exact URL is already open and authenticated. The only
+  in-place read is hand-rolled `Runtime.evaluate(document.body.innerText)`, which
+  loses the extractor (Readability → markdown, tables, link refs).
+- `tool:` — **no guard against re-opening a URL the user already has open.**
+  `web_fetch`/`createTarget` on a `user` browser happily duplicates a live tab of
+  the same origin. For auth'd sites this is the riskiest possible action and it is
+  silent.
+- `request:` — the `web_fetch` `browser` description says a navigator-cdp browser
+  is "the user's real, visible window" but not that `web_fetch` opens a **new**
+  tab there, nor how to read an existing tab instead. Nothing steers the LLM to
+  `Target.getTargets` → read-in-place.
+- `response:` — `web_page_screenshot(targetId, quality:"low", fullPage:false)`
+  returned ~150K chars: the JPEG is emitted as a markdown `data:` URI inside a
+  **text** content block (`src/mcp-server.js:2328`), not an MCP `image` block, so
+  clients count it as text tokens and refuse it (Claude Code saved it to a file;
+  the agent never saw the screenshot).
+
+### Simplification (what should change so the next LLM doesn't trip)
+
+- `web_fetch(targetId)` — extract from an existing tab in place, no navigation,
+  same extractor/hint pipeline as a URL fetch.
+- On a `user` browser, a `web_fetch`/`createTarget` URL that matches an open tab
+  reads (or refuses with a pointer to) that tab instead of opening a duplicate.
+- Tool descriptions state plainly: on `user` browsers, prefer reading the open tab.
+- Screenshots return MCP `image` content blocks.
+
+### Plan
+
+`plans/82_read-open-user-tab-in-place.md` — one section per finding, each with unit + live MCP tests.
+
+### Fix + verify
+
+- Not started (plan 82 proposed).

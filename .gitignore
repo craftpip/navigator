@@ -1,7 +1,9 @@
 node_modules/
+# Any .env variant holds secrets; only the documented examples are tracked.
 .env
-.env.backup-*
-.env.bak*
+.env.*
+!.env.example
+!.env.example.*
 npm-debug.log*
 screenshots/*.png
 screenshots/*.jpg

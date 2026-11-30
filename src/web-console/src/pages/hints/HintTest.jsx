@@ -2,9 +2,19 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { hintUrlMismatch, KEEP_TEST_TARGET_ID } from "./constants.js";
 import { renderMarkdown } from "../../markdown.js";
 import { Spinner } from "../../components/ui.jsx";
+import { loginRedirectPath } from "../../lib/request.js";
 
-async function fetchHintText(url) {
-  const response = await fetch(url, { cache: "no-store" });
+async function fetchHintText(url, hint) {
+  const response = await fetch(url, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ hint }),
+  });
+  if (response.status === 401) {
+    window.location.assign(loginRedirectPath());
+    return { ok: false, error: "Console login required", cacheState: "off" };
+  }
   const body = await response.text();
   const cacheState = response.headers.get("x-cache") || "off";
   if (response.ok) return { ok: true, text: body, cacheState };
@@ -31,8 +41,8 @@ export function HintTestPanel({ hint }) {
   const [screenshot, setScreenshot] = useState("");
   const [shotVersion, setShotVersion] = useState(0);
   const runningRef = useRef(false);
+  // The signature of the hint the last finished test ran with.
   const lastHintSigRef = useRef("");
-  const prevHintSigRef = useRef("");
   const hintSig = JSON.stringify(hint);
   useEffect(() => {
     if (!testUrl && hint?.testUrls?.[0]) setTestUrl(hint.testUrls[0]);
@@ -56,8 +66,8 @@ export function HintTestPanel({ hint }) {
     setRunning(true);
     try {
       const targetParam = keepTabOpen ? `&targetId=${encodeURIComponent(KEEP_TEST_TARGET_ID)}` : "";
-      const url = `/extract?url=${encodeURIComponent(testUrl)}&maxChars=999999${targetParam}&hint=${encodeURIComponent(JSON.stringify(hint))}`;
-      const response = await fetchHintText(url);
+      const url = `/extract?url=${encodeURIComponent(testUrl)}&maxChars=999999${targetParam}`;
+      const response = await fetchHintText(url, hint);
       if (response.ok) {
         const tables = (response.text.match(/^- Tables extracted: (\d+)$/gm) || []).reduce(
           (sum, line) => sum + Number(line.match(/(\d+)/)[1]),
@@ -84,14 +94,15 @@ export function HintTestPanel({ hint }) {
       setRunning(false);
     }
   }, [hint, testUrl, keepTabOpen]);
+  // Auto re-run: whenever the hint differs from the one last tested. This
+  // also re-checks when a run finishes (`running` flips), so an edit made
+  // while a test was running is tested next instead of being skipped.
   useEffect(() => {
-    if (prevHintSigRef.current === hintSig) return undefined;
-    prevHintSigRef.current = hintSig;
-    if (!rerun || !testUrl || runningRef.current) return undefined;
+    if (!rerun || !testUrl || running) return undefined;
     if (lastHintSigRef.current === hintSig) return undefined;
     const timer = setTimeout(() => runTest(), 800);
     return () => clearTimeout(timer);
-  }, [rerun, hintSig, testUrl, runTest]);
+  }, [rerun, hintSig, testUrl, runTest, running]);
   useEffect(() => {
     if (!showScreenshot || !testUrl || !result?.ok) return undefined;
     let cancelled = false;

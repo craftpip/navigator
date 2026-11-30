@@ -24,19 +24,58 @@ var LocalHandler = (function() {
     };
   }
 
+  /**
+   * Browser.close on a USER's browser (plan 86): the old handler removed
+   * chrome.windows.getCurrent() — the user's own window, with all their tabs.
+   * Now it only closes what the agent created (CDP-created windows and
+   * CDP-created tabs) and detaches the debugger from tabs it attached; the
+   * user's windows/tabs are never closed. With nothing agent-created to
+   * close it is a no-op that reports an error. (The relay also intercepts
+   * Browser.close from gateway clients; this is the extension-side guard.)
+   */
   function browserClose(context) {
-    var attachedTabIds = context._state.getAttachedTabIds();
-    return Promise.all(attachedTabIds.map(function(tabId) {
-      return chrome.debugger.detach({ tabId: tabId }).then(function() {
-        context._state.removeAttachedTab(tabId);
-      }).catch(function() {});
-    })).then(function() {
-      return chrome.windows.getCurrent().then(function(win) {
-        if (win && win.id !== undefined) {
-          chrome.windows.remove(win.id);
-        }
-        return {};
+    var state = context._state;
+    var windowIds = state.getCDPCreatedWindows().map(function(reg) { return reg.windowId; });
+    var tabIds = state.getCDPCreatedTabIds();
+    var attachedTabIds = state.getAttachedTabIds();
+
+    var detachAll = Promise.all(attachedTabIds.map(function(tabId) {
+      return DebuggerManager.detach(tabId);
+    }));
+
+    if (windowIds.length === 0 && tabIds.length === 0) {
+      return detachAll.then(function() {
+        return Promise.reject({
+          code: CDPError.SERVER_ERROR,
+          message: 'Browser.close refused: this is the user\'s browser and the agent created no windows or tabs to close'
+        });
       });
+    }
+
+    return detachAll.then(function() {
+      var closeWindows = windowIds.map(function(windowId) {
+        return new Promise(function(resolve) {
+          chrome.windows.remove(windowId, function() {
+            if (!chrome.runtime.lastError) state.removeCDPCreatedWindow(windowId);
+            resolve();
+          });
+        });
+      });
+      return Promise.all(closeWindows);
+    }).then(function() {
+      // Agent tabs in the user's windows (tab mode). Tabs inside the windows
+      // just closed are already gone; their remove error is ignored.
+      return Promise.all(tabIds.map(function(tabId) {
+        return new Promise(function(resolve) {
+          chrome.tabs.remove(tabId, function() {
+            void chrome.runtime.lastError;
+            state.removeCDPCreatedTab(tabId);
+            resolve();
+          });
+        });
+      }));
+    }).then(function() {
+      return {};
     });
   }
 
@@ -44,9 +83,13 @@ var LocalHandler = (function() {
     return {};
   }
 
+  // TabList.getAllAsTargets is callback-only; returning its (undefined)
+  // return value made a direct Target.getTargets reply {}. Mirrors Firefox.
   function targetGetTargets() {
-    return TabList.getAllAsTargets(function(targets) {
-      return { targetInfos: targets };
+    return new Promise(function(resolve) {
+      TabList.getAllAsTargets(function(targets) {
+        resolve({ targetInfos: targets || [] });
+      });
     });
   }
 
@@ -118,7 +161,7 @@ var LocalHandler = (function() {
   }
 
   function targetAttachToBrowserTarget() {
-    return { sessionId: 'browser-session' };
+    return { sessionId: CDPUtils.BROWSER_SESSION_ID };
   }
 
   function systemInfoGetInfo() {

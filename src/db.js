@@ -428,6 +428,9 @@ export function pruneActivity(force = false) {
     db.prepare("DELETE FROM page_ops WHERE ts < ?").run(cutoff);
     db.prepare("DELETE FROM activity_events WHERE ts < ?").run(cutoff);
     db.prepare("DELETE FROM engine_attempts WHERE search_id IS NULL AND ts < ?").run(cutoff);
+    // mcp_calls hold tool args and response previews — same retention as the
+    // activity rows they link to, or the table grows without bound.
+    db.prepare("DELETE FROM mcp_calls WHERE ts < ?").run(cutoff);
   } catch (error) {
     console.error(`⚠️  Activity prune failed: ${String(error?.message || error)}`);
   }

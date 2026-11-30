@@ -212,3 +212,37 @@ export function formatCropResponse(payload) {
 
   return report.toContent();
 }
+
+/**
+ * Which stored-output modes this server can honor for a capture tool
+ * (plan 85 fix 6). `file` needs ENABLE_SCREENSHOT_PATH (screenshotPathPrefix —
+ * otherwise the returned path is a container-internal path nobody can open)
+ * and `url` needs ENABLE_SCREENSHOT_DOWNLOAD_LINK (otherwise /download/<id>
+ * 404s). One rule for web_page_screenshot and web_page_svg, used both for the
+ * advertised schema enum and for the per-call decision.
+ * @param {object} config server config
+ * @param {string} inlineMode the always-available mode ("base64" / "inline")
+ */
+export function availableOutputModes(config, inlineMode) {
+  const modes = [inlineMode];
+  if (config?.screenshotPathPrefix) modes.push("file");
+  if (config?.enableScreenshotDownloadLink) modes.push("url");
+  return modes;
+}
+
+/**
+ * Resolve a requested output mode against what the server allows. An
+ * unavailable request falls back to the inline mode and says why.
+ * @returns {{ mode: string, note: string | null }}
+ */
+export function resolveOutputMode(requested, config, inlineMode) {
+  const modes = availableOutputModes(config, inlineMode);
+  if (requested === undefined || requested === null || requested === "") return { mode: inlineMode, note: null };
+  if (modes.includes(requested)) return { mode: requested, note: null };
+  const why = requested === "file"
+    ? "ENABLE_SCREENSHOT_PATH is not set on this server"
+    : requested === "url"
+      ? "ENABLE_SCREENSHOT_DOWNLOAD_LINK is not enabled on this server"
+      : `unknown output "${requested}"`;
+  return { mode: inlineMode, note: `output "${requested}" unavailable (${why}) — returned ${inlineMode} instead` };
+}

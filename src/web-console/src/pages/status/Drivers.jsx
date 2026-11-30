@@ -32,6 +32,12 @@ function RelayAuth({ browser }) {
       <div className="relay-auth-msg">
         A connection request from <b>{browser.name}</b> is waiting. Enter this PIN in the Chrome extension popup within 60 seconds:
       </div>
+      {browser.pin ? null : (
+        <div className="relay-auth-msg">
+          The PIN is only shown to an administrator. Sign in to the console (set CONSOLE_PASSWORD if
+          there is no login), or read it from the server log.
+        </div>
+      )}
       <div className="relay-auth-code">
         <span className="relay-pin">{browser.pin || "······"}</span>
         <button

@@ -1472,11 +1472,39 @@ describe("browserOpenAndExtract with flow hints", () => {
       const { browserOpenAndExtract } = await import("../src/search.js");
       const result = await browserOpenAndExtract({ url: "https://example.com/page", includeSeoAnalysis: false });
 
-      expect(page.waitForSelector).toHaveBeenCalledWith(".delayed", { state: "visible", timeout: 5000 });
+      expect(page.waitForSelector).toHaveBeenCalledWith(".delayed", { visible: true, timeout: 5000 });
       expect(result.text).toContain("### Delayed");
       expect(result.text).toContain("Delayed content arrived.");
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps wait-step states onto Puppeteer options (plan 83 §4)", async () => {
+    const { waitForSelectorState } = await import("../src/search.js");
+    const page = { waitForSelector: vi.fn(async () => true), waitForFunction: vi.fn(async () => true) };
+    await waitForSelectorState(page, ".a", "visible", 100);
+    await waitForSelectorState(page, ".a", "attached", 100);
+    await waitForSelectorState(page, ".a", "hidden", 100);
+    await waitForSelectorState(page, ".a", "detached", 100);
+    expect(page.waitForSelector.mock.calls).toEqual([
+      [".a", { visible: true, timeout: 100 }],
+      [".a", { timeout: 100 }],
+      [".a", { hidden: true, timeout: 100 }]
+    ]);
+    // Never the Playwright-only `state` key, which Puppeteer ignores.
+    for (const [, options] of page.waitForSelector.mock.calls) expect(options).not.toHaveProperty("state");
+    const [fn, options, selector] = page.waitForFunction.mock.calls[0];
+    expect(options).toEqual({ timeout: 100 });
+    expect(selector).toBe(".a");
+    const dom = new JSDOM(`<div class="a"></div>`);
+    globalThis.document = dom.window.document;
+    try {
+      expect(fn(".a")).toBe(false);
+      expect(fn(".missing")).toBe(true);
+    } finally {
+      delete globalThis.document;
+      dom.window.close();
     }
   });
 
@@ -1705,6 +1733,33 @@ describe("browserOpenAndExtract with flow hints", () => {
       expect(result.url).toBe("https://example.com/blog/article/");
       expect(result.text).toContain("### Detail");
       expect(result.text).toContain("Full article body.");
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("a flow navigate step never opens a file:// URL, even from an unvalidated hint (plan 90 P1)", async () => {
+    const states = [
+      {
+        url: "https://example.com/list/",
+        title: "List",
+        html: `<!doctype html><html><head><title>List</title></head><body><div class="item"><p>An item.</p></div></body></html>`
+      }
+    ];
+    const hint = interactiveFlowHint([
+      { action: "extract", label: "List", content: { blocks: [{ selector: ".item", label: "Item", priority: "high", format: "text" }] } },
+      { action: "navigate", url: "file:///app/.env", waitForSelector: "body" },
+      { action: "extract", label: "Env", content: { blocks: [{ selector: "body", label: "Body", priority: "high", format: "text" }] } }
+    ]);
+    const { manager, page, tempDir } = await makeFlowManager(states, hint);
+    mockGetBrowserManager.mockResolvedValue(manager);
+    try {
+      const { browserOpenAndExtract } = await import("../src/search.js");
+      const outcome = await browserOpenAndExtract({ url: "https://example.com/list/", includeSeoAnalysis: false })
+        .then((result) => JSON.stringify(result), (error) => String(error?.message || error));
+      const gotoTargets = page.goto.mock.calls.map((call) => String(call[0]));
+      expect(gotoTargets.some((u) => u.toLowerCase().startsWith("file:"))).toBe(false);
+      expect(outcome).toMatch(/only navigate to http\(s\) pages/);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }

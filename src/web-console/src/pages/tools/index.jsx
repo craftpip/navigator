@@ -3,30 +3,24 @@ import { RequestForm } from "./RequestForm.jsx";
 import { ResponsePanel } from "./ResponsePanel.jsx";
 import { Loading } from "../../components/ui.jsx";
 
+// Ordered as a person reaches for them: web tools first, then a tab's
+// life cycle (open → load → read → act), then the rarer window controls.
 const TOOL_GROUPS = [
-  ["WEB", (n) => n.startsWith("web_")],
-  ["BROWSERS", (n) => n === "list_browsers"],
-  ["TARGET", (n) => n.startsWith("Target.")],
-  ["DOM", (n) => n.startsWith("DOM.")],
-  ["INPUT", (n) => n.startsWith("Input.")],
-  ["PAGE", (n) => n.startsWith("Page.")],
-  ["NETWORK", (n) => n.startsWith("Network.")],
-  ["RUNTIME", (n) => n.startsWith("Runtime.")],
-  ["WINDOW", (n) => n.startsWith("Browser.")],
+  ["Web", "search, fetch, screenshots", (n) => n.startsWith("web_")],
+  ["Browsers", "which browsers exist", (n) => n === "list_browsers"],
+  ["Tabs", "open, list, close", (n) => n.startsWith("Target.")],
+  ["Page", "load and history", (n) => n.startsWith("Page.")],
+  ["Read", "DOM and scripts", (n) => n.startsWith("DOM.") || n.startsWith("Runtime.")],
+  ["Act", "mouse and keyboard", (n) => n.startsWith("Input.")],
+  ["Network", "requests seen", (n) => n.startsWith("Network.")],
+  ["Window", "size and focus", (n) => n.startsWith("Browser.")],
 ];
 
-function toolGroup(name) {
-  return TOOL_GROUPS.find(([, pred]) => pred(name))?.[0] || "OTHER";
-}
-
 function groupTools(tools) {
-  const groups = new Map();
-  for (const tool of tools) {
-    const label = toolGroup(tool.name);
-    if (!groups.has(label)) groups.set(label, []);
-    groups.get(label).push(tool);
-  }
-  return [...groups.entries()];
+  const groups = TOOL_GROUPS.map(([label, hint, pred]) => ({ label, hint, tools: tools.filter((tool) => pred(tool.name)) }));
+  const other = tools.filter((tool) => !TOOL_GROUPS.some(([, , pred]) => pred(tool.name)));
+  if (other.length) groups.push({ label: "Other", hint: "", tools: other });
+  return groups.filter((group) => group.tools.length);
 }
 
 function Tools() {
@@ -54,23 +48,24 @@ function Tools() {
         <Loading>Loading tools…</Loading>
       ) : (
         <>
-          <nav className="tool-groups">
-            {groupTools(tools).map(([label, groupTools]) => (
-              <span key={label} className="tool-group">
-                <span className="tool-group-tag">{label}</span>
-                {groupTools.map((tool) => (
-                  <button
-                    key={tool.name}
-                    className={
-                      "tool-chip" + (tool.name === toolName ? " active" : "")
-                    }
-                    onClick={() => selectTool(tool)}
-                    title={tool.description}
-                  >
-                    {tool.name}
-                  </button>
-                ))}
-              </span>
+          <nav className="tool-groups" aria-label="Tools">
+            {groupTools(tools).map((group) => (
+              <div key={group.label} className="tool-group">
+                <span className="tool-group-tag" title={group.hint || undefined}>{group.label}</span>
+                <div className="tool-group-chips">
+                  {group.tools.map((tool) => (
+                    <button
+                      key={tool.name}
+                      className={"tool-chip" + (tool.name === toolName ? " active" : "")}
+                      aria-pressed={tool.name === toolName}
+                      onClick={() => selectTool(tool)}
+                      title={tool.description}
+                    >
+                      {tool.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
             ))}
           </nav>
           {activeTool && (

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { formatTrendLabel } from "../../lib/format.js";
 import { Empty, Loading } from "../../components/ui.jsx";
-import { WEB_TOOLS, classifyError } from "../../lib/request.js";
+import { classifyError } from "../../lib/request.js";
 
 export const CATEGORY_SERIES = [
   { key: "total", label: "Total requests", color: "var(--series-total)" },
@@ -241,7 +241,7 @@ export function computeStatus(health, stats, ok) {
   if (health?.vnc?.enabled && !health.vnc.running)
     mark("degraded", "VNC enabled but noVNC unreachable");
   const errors = (stats?.requests?.recentErrors || []).filter(
-    (entry) => WEB_TOOLS.has(entry.tool) && !classifyError(entry).expected,
+    (entry) => classifyError(entry).family === "Web Browsing" && !classifyError(entry).expected,
   );
   if (errors.length)
     mark("degraded", `${errors.length} recent web browsing error(s)`, {

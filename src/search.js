@@ -3,7 +3,6 @@ import { DEFAULT_MAX_CHARS, DEFAULT_SEARCH_ENABLED_ENGINES } from "./config.js";
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { performance } from "node:perf_hooks";
-import vm from "node:vm";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -17,7 +16,8 @@ import {
   recordSearchStart,
   searchContext
 } from "./activity.js";
-import { findMatchingHints, findMatchingManagedHints, getDomainHints, getWildcardHint, loadManagedHints, getManagedHintsPath, compileScriptSource, FLOW_TOTAL_TIMEOUT_MAX, SCRIPT_TIMEOUT_DEFAULT_MS, SCRIPT_TIMEOUT_MAX_MS } from "./domain-hints.js";
+import { runSandboxedScript, ScriptSandboxError } from "./script-sandbox/index.js";
+import { expandFlowNavigateUrl, findMatchingHints, findMatchingManagedHints, getDomainHints, getWildcardHint, loadManagedHints, getManagedHintsPath, FLOW_TOTAL_TIMEOUT_MAX, SCRIPT_TIMEOUT_DEFAULT_MS, SCRIPT_TIMEOUT_MAX_MS } from "./domain-hints.js";
 import { htmlToMarkdown } from "./markdown.js";
 import { getEngineDriver, getEngineMetadata, SUPPORTED_ENGINES } from "./engines/index.js";
 import { fetchDuckDuckGoInstantAnswers } from "./engines/instant-answers.js";
@@ -29,6 +29,8 @@ import { parseHtmlToDom } from "./extractors/helpers.js";
 import { extract as trafilaturaExtract } from "./extractors/trafilatura.js";
 import { WebFetchOperation } from "./web-fetch-operation.js";
 import { NavigationOutcome, finalizeFetchResult, detectBotChallenge } from "./page-outcome.js";
+import { resolveFlowNavigateUrl } from "./url-policy.js";
+import { PageCapture } from "./page-capture.js";
 import {
   safeTruncateText,
   extractTablesFromDocument,
@@ -82,39 +84,49 @@ async function waitForContent(page, { pollInterval = 300, stableMs = 500, minCha
   }
 }
 
-async function waitForMutations(page, { maxWait = 5000, stableMs = 500 } = {}) {
+/**
+ * Wait until the DOM has been quiet for `stableMs` (or `maxWait` passes).
+ *
+ * One observer per call, created and resolved inside a single page.evaluate.
+ * The old version kept a window-level flag and ran inside waitForFunction's
+ * rAF poll: every frame installed another MutationObserver (~300 over 5 s),
+ * and once the flag was set it stayed set, so a later flow step's "mutation"
+ * wait returned at once without waiting at all (plan 90 P4).
+ */
+export async function waitForMutations(page, { maxWait = 5000, stableMs = 500 } = {}) {
+  const inPage = ({ stableMs: quietMs, maxWait: limitMs }) => new Promise((resolve) => {
+    const root = document.body || document.documentElement;
+    if (!root) {
+      resolve("no-document");
+      return;
+    }
+    let quietTimer = null;
+    let observer = null;
+    const finish = (reason) => {
+      clearTimeout(quietTimer);
+      clearTimeout(limitTimer);
+      if (observer) observer.disconnect();
+      resolve(reason);
+    };
+    const limitTimer = setTimeout(() => finish("max-wait"), limitMs);
+    const armQuietTimer = () => {
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(() => finish("settled"), quietMs);
+    };
+    observer = new MutationObserver(armQuietTimer);
+    observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
+    armQuietTimer();
+  });
+  let guard = null;
   try {
-    await page.waitForFunction(
-      (stableMs) => {
-        if (!window.__mutationSettled) {
-          window.__mutationSettled = false;
-          let timer;
-          const observer = new MutationObserver(() => {
-            clearTimeout(timer);
-            timer = setTimeout(() => {
-              window.__mutationSettled = true;
-              observer.disconnect();
-            }, stableMs);
-          });
-          observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            characterData: true
-          });
-          timer = setTimeout(() => {
-            if (!window.__mutationSettled) {
-              window.__mutationSettled = true;
-              observer.disconnect();
-            }
-          }, stableMs);
-        }
-        return window.__mutationSettled;
-      },
-      { timeout: maxWait },
-      stableMs
-    );
+    return await Promise.race([
+      page.evaluate(inPage, { stableMs, maxWait }),
+      new Promise((resolve) => { guard = setTimeout(() => resolve("max-wait"), maxWait + 1000); })
+    ]);
   } catch {
-    // timeout or page closed
+    return "error"; // page closed or navigated mid-wait
+  } finally {
+    clearTimeout(guard);
   }
 }
 
@@ -636,7 +648,8 @@ export async function renderContentBlocks(doc, hint, {
   const zeroMatch = [];
   const postProcessorWarnings = [];
   const order = { high: 0, medium: 1, low: 2 };
-  const sorted = [...content].sort((a, b) => (order[a.priority] || 1) - (order[b.priority] || 1));
+  // `??`, not `||`: high is 0, and `0 || 1` demoted high blocks to medium.
+  const sorted = [...content].sort((a, b) => (order[a.priority] ?? 1) - (order[b.priority] ?? 1));
 
   for (const block of sorted) {
     const elements = doc.querySelectorAll(block.selector);
@@ -730,11 +743,17 @@ export async function renderContentBlocks(doc, hint, {
     ...zeroMatch.map((selector) => `section selector "${selector}" matched 0 elements`),
     ...postProcessorWarnings
   ];
+  // Same truncation contract as the extractor pipeline (truncateResult):
+  // cut once and say so via `truncated`, so callers render the truncation
+  // note instead of silently dropping the tail (flow stages are cut at
+  // FLOW_STAGE_CAPTURE_LIMIT here).
+  const truncated = Number.isFinite(maxChars) && maxChars > 0 && text.length > maxChars;
   return {
     title: cleanWhitespace(doc.title || fallbackTitle || ""),
     url,
-    text: safeTruncateText(text, maxChars),
+    text: truncated ? text.slice(0, maxChars).trimEnd() : text,
     textOriginalLength: text.length,
+    truncated,
     ...(warnings.length ? { warnings } : {})
   };
 }
@@ -1042,18 +1061,13 @@ function buildSeoAnalysis({ snapshot, extracted, maxChars }) {
   };
 }
 
-function dedupeAndMergeResults(results, limitPerEngine) {
+export function dedupeAndMergeResults(results, limitPerEngine) {
   const byEngineCount = new Map();
   const byUrl = new Map();
 
   for (const result of results) {
-    const engineCount = byEngineCount.get(result.engine) || 0;
-    if (engineCount >= limitPerEngine) continue;
-
     const url = normalizeUrl(result.url);
     if (!url) continue;
-
-    byEngineCount.set(result.engine, engineCount + 1);
 
     const item = {
       title: cleanWhitespace(result.title),
@@ -1061,19 +1075,22 @@ function dedupeAndMergeResults(results, limitPerEngine) {
       snippet: cleanWhitespace(result.snippet)
     };
 
-    if (!byUrl.has(url)) {
-      byUrl.set(url, {
-        ...item,
-        llmText: buildLlmText(item)
-      });
+    // A duplicate URL only enriches the existing entry; it never spends an
+    // engine's per-query budget (overlapping SERP rows would otherwise turn
+    // limit 5 into 3 unique results).
+    if (byUrl.has(url)) {
+      const existing = byUrl.get(url);
+      if (!existing.snippet && item.snippet) {
+        existing.snippet = item.snippet;
+        existing.llmText = buildLlmText(existing);
+      }
       continue;
     }
 
-    const existing = byUrl.get(url);
-    if (!existing.snippet && item.snippet) {
-      existing.snippet = item.snippet;
-      existing.llmText = buildLlmText(existing);
-    }
+    const engineCount = byEngineCount.get(result.engine) || 0;
+    if (engineCount >= limitPerEngine) continue;
+    byEngineCount.set(result.engine, engineCount + 1);
+    byUrl.set(url, { ...item, llmText: buildLlmText(item) });
   }
 
   return [...byUrl.values()].slice(0, Math.max(1, limitPerEngine || 1));
@@ -1117,7 +1134,7 @@ async function runSearchEngine({ manager, query, engine, config, limit }) {
     await driver.submit(page, query);
     const t2 = performance.now();
 
-    const result = await driver.extract(page);
+    const result = await driver.extract(page, { query, limit });
     const t3 = performance.now();
 
     console.error(`⏱️  ${engine}: acquire_window=${Math.round(t1 - t0)}ms → search_submit=${Math.round(t2 - t1)}ms → extract_results=${Math.round(t3 - t2)}ms | total=${Math.round(t3 - t0)}ms`);
@@ -1636,7 +1653,7 @@ function enrichNumericLinkText(a, text, href) {
   return text;
 }
 
-function extractLinksFromHtml({ html, url, dom: providedDom }) {
+export function extractLinksFromHtml({ html, url, dom: providedDom }) {
   const cleanHtml = (html || "").replace(/<style[\s\S]*?<\/style>/gi, "");
   const dom = providedDom || new JSDOM(cleanHtml || "<body></body>", { url });
   const ownedDom = !providedDom;
@@ -1655,7 +1672,11 @@ function extractLinksFromHtml({ html, url, dom: providedDom }) {
     }
     const nearestHeadingByElement = new Map();
     let lastHeading = "";
-    const stack = [...container.children];
+    // Pre-order, document order: the stack is LIFO, so push children in
+    // reverse — including the body's own children (pushing those in document
+    // order visited the LAST top-level subtree first and attributed headings
+    // from below a link to it).
+    const stack = [...container.children].reverse();
     while (stack.length) {
       const el = stack.pop();
       if (headingTexts.has(el)) lastHeading = headingTexts.get(el);
@@ -1833,7 +1854,8 @@ function renderExtractedStage(label, extracted) {
     text: parts.join("\n"),
     tables: extracted?.tables || [],
     warnings: extracted?.warnings || [],
-    textOriginalLength: extracted?.textOriginalLength || 0
+    textOriginalLength: extracted?.textOriginalLength || 0,
+    truncated: extracted?.truncated === true
   };
 }
 
@@ -1856,7 +1878,9 @@ function mergeExtractedStages(stages, maxChars, preCollectedLinks = []) {
     if (stage.warnings?.length) warnings.push(...stage.warnings);
   }
   const fullText = textParts.join("\n\n").trim();
-  const truncated = fullText.length > maxChars;
+  // A stage already cut at its capture limit is lost content too, even when
+  // the merged text fits maxChars.
+  const truncated = fullText.length > maxChars || stages.some((stage) => stage.truncated === true);
   return {
     text: truncated ? fullText.slice(0, maxChars).trimEnd() : fullText,
     truncated,
@@ -1933,6 +1957,26 @@ async function replayFlowFromSnapshot({ url, html, hint, maxChars, debug, hintNo
     ...(merged.links.length ? { links: merged.links } : {}),
     ...(merged.warnings.length ? { warnings: merged.warnings } : {})
   };
+}
+
+/**
+ * Wait for a flow `wait` step's selector to reach a Playwright-style state on
+ * a Puppeteer page. Puppeteer's waitForSelector only knows `visible` /
+ * `hidden` booleans — passing `{ state }` is silently ignored and waits for
+ * the element to appear, which inverted `state: "hidden"`.
+ */
+export function waitForSelectorState(page, selector, state, timeout) {
+  switch (state) {
+    case "attached":
+      return page.waitForSelector(selector, { timeout });
+    case "hidden":
+      return page.waitForSelector(selector, { hidden: true, timeout });
+    case "detached":
+      return page.waitForFunction((sel) => !document.querySelector(sel), { timeout }, selector);
+    case "visible":
+    default:
+      return page.waitForSelector(selector, { visible: true, timeout });
+  }
 }
 
 async function executeFlow({ page, hint, config, maxChars: _maxChars, debug, debugLog, withPageTimeout, withOperationDeadline, operationTimeoutMs, defaultExtractSkipSelectors, signal }) {
@@ -2051,7 +2095,7 @@ async function executeFlow({ page, hint, config, maxChars: _maxChars, debug, deb
         if (step.selector) {
           const waitTimeout = step.timeoutMs ?? FLOW_STEP_DEFAULT_TIMEOUT_MS;
           await withPageTimeout("flow_wait", () =>
-            page.waitForSelector(step.selector, { state: step.state || "visible", timeout: waitTimeout })
+            waitForSelectorState(page, step.selector, step.state || "visible", waitTimeout)
           ).catch((error) => {
             throw new Error(
               `Domain hint flow step ${stepIndex} wait failed: selector "${step.selector}" (state "${step.state || "visible"}"): ${String(error?.message || error)}`
@@ -2059,8 +2103,10 @@ async function executeFlow({ page, hint, config, maxChars: _maxChars, debug, deb
           });
         }
         if (step.stabilizeStrategy !== "none") {
+          // A hidden/detached gate has no element left to scope a content wait to.
+          const presentGate = step.selector && !["hidden", "detached"].includes(step.state) ? step.selector : undefined;
           await withPageTimeout("flow_wait_stabilize", () =>
-            stabilizePage(page, hint, config, step.stabilizeStrategy, step.selector || undefined)
+            stabilizePage(page, hint, config, step.stabilizeStrategy, presentGate)
           );
           await checkBot();
         }
@@ -2095,7 +2141,7 @@ async function executeFlow({ page, hint, config, maxChars: _maxChars, debug, deb
           }
         }
       } else if (step.action === "navigate") {
-        const target = new URL(step.url, page.url()).href;
+        const target = resolveFlowNavigateUrl(expandFlowNavigateUrl(step, page.url()), page.url(), `flow step ${stepIndex} navigate.url`);
         await withPageTimeout("flow_navigate", () =>
           page.goto(target, { waitUntil: "domcontentloaded", timeout: operationTimeoutMs })
         );
@@ -2207,7 +2253,7 @@ export function extractMarkdownLinks(text, { limit = 500 } = {}) {
   return found;
 }
 
-export async function runScriptExtraction({ page, hint, config, maxChars, debug, debugLog, withPageTimeout, withOperationDeadline, operationTimeoutMs, includeSeoAnalysis, hintNote, startTime, defaultExtractSkipSelectors, signal }) {
+export async function runScriptExtraction({ page, hint, maxChars, debug, withPageTimeout, withOperationDeadline, includeSeoAnalysis, hintNote, startTime, signal }) {
   if (signal?.aborted) throw new Error("Script extraction aborted before execution");
   const scriptSource = hint?.script;
   if (typeof scriptSource !== "string" || !scriptSource.trim()) {
@@ -2218,53 +2264,20 @@ export async function runScriptExtraction({ page, hint, config, maxChars, debug,
     SCRIPT_TIMEOUT_MAX_MS
   );
 
-  const sandbox = {
-    page,
-    capturePageState: () => capturePageState(page),
-    console,
-    setTimeout,
-    setInterval,
-    clearTimeout,
-    clearInterval,
-    URL,
-    URLSearchParams,
-    JSON,
-    Math,
-    Date,
-    parseInt,
-    parseFloat,
-    isNaN,
-    isFinite,
-    Promise,
-    Array,
-    Object,
-    String,
-    Number,
-    Boolean,
-    Map,
-    Set,
-    RegExp,
-    Error,
-    TypeError,
-    RangeError,
-    undefined
-  };
-  const context = vm.createContext(sandbox, { name: "script-hint" });
-  let compiled;
-  try {
-    compiled = compileScriptSource(scriptSource);
-  } catch (error) {
-    throw new Error(`Script hint failed: ${String(error?.message || error)}`);
-  }
+  // Sandboxed run (plan 83): a worker thread the deadline can kill, a vm
+  // context holding no host objects, and a whitelisted page bridge.
   let rawResult;
   try {
     rawResult = await withOperationDeadline("script_execution", () =>
-      compiled.runInContext(context, { timeout: timeoutMs })
+      runSandboxedScript(scriptSource, {
+        page,
+        timeoutMs,
+        capturePageState: () => capturePageState(page),
+        signal
+      })
     );
   } catch (error) {
-    if (String(error?.message || "").includes("Script execution timed out")) {
-      throw new Error(`Script hint timed out after ${timeoutMs}ms`);
-    }
+    if (error instanceof ScriptSandboxError) throw new Error(error.message);
     throw new Error(`Script hint failed: ${String(error?.message || error)}`);
   }
   if (signal?.aborted) throw new Error("Script extraction aborted during execution");
@@ -2345,6 +2358,91 @@ function withTruncationNote(text, extracted) {
   return `${text}\n\n*(Response truncated — full page is ${extracted.textOriginalLength} chars, increase maxChars to see more)*`;
 }
 
+/**
+ * Pick the first domain-hint candidate whose requireSelector (if any) is
+ * present in an already-parsed document — the static counterpart of
+ * firstMatchingHint() for HTML that is not on a live page.
+ */
+function firstMatchingHintInDocument(document, candidates) {
+  for (const candidate of candidates || []) {
+    if (!candidate?.requireSelector) return candidate;
+    try {
+      if (document.querySelector(candidate.requireSelector)) return candidate;
+    } catch {
+      // An invalid selector cannot match.
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract from caller-supplied HTML (/extract?cacheHtml=1) without a browser.
+ * Domain hints match by domain/path (already in `hintCandidates`) and by
+ * requireSelector against the parsed HTML, so cached extraction applies the
+ * same hint a live fetch would. Returns null when the matched hint needs a
+ * live page (a flow that cannot replay from a snapshot).
+ */
+async function serveFromCachedHtml({ url, html, hint, hintCandidates, maxChars, debug, hintNote, defaultExtractSkipSelectors, config, operation }) {
+  const tCache = performance.now();
+  const dom = parseHtmlToDom(html, url);
+  let effectiveHint = hint;
+  try {
+    effectiveHint = firstMatchingHintInDocument(dom.window.document, hintCandidates) || hint;
+  } catch {
+    // Matching failures fall back to the wildcard / override hint.
+  }
+
+  if (effectiveHint?.flow?.length) {
+    dom.window.close();
+    if (!isSnapshotReplayableFlow(effectiveHint.flow)) return null;
+    const replayed = await operation.wait("cached_flow_replay", () => replayFlowFromSnapshot({
+      url,
+      html,
+      hint: effectiveHint,
+      maxChars,
+      debug,
+      hintNote,
+      defaultExtractSkipSelectors,
+      config,
+      signal: operation.signal
+    }));
+    if (debug) console.log(`[web_fetch] [${url}] cached flow replay: ${Math.round(performance.now() - tCache)}ms (browser skipped)`);
+    return replayed;
+  }
+
+  let extracted;
+  let links;
+  try {
+    // Links first: text extraction strips noise from the shared DOM.
+    links = extractLinksFromHtml({ dom, url });
+    extracted = await operation.wait("cached_html_extraction", () => extractTextFromHtml({
+      html,
+      url,
+      maxChars,
+      fallbackTitle: "",
+      hint: effectiveHint,
+      browserText: "",
+      debug,
+      defaultExtractSkipSelectors,
+      config,
+      signal: operation.signal,
+      dom
+    }));
+  } finally {
+    dom.window.close();
+  }
+  let finalText = withTruncationNote(extracted.text || "", extracted);
+  if (hintNote) {
+    finalText = `${hintNote}\n\n${finalText}`;
+  }
+  if (debug) console.log(`[web_fetch] [${url}] cached-html extraction: ${Math.round(performance.now() - tCache)}ms (browser skipped)`);
+  return {
+    ...extracted,
+    text: finalText,
+    ...(links.length ? { links } : {})
+  };
+}
+
 export async function browserOpenAndExtract({ url, maxChars: requestedMaxChars, includeSeoAnalysis = true, hintOverride = null, cachedHtml = null, captureHtml = false, browser = "", requestScript = null, requestScriptOptions, allowedMcpBrowsers = null }) {
   const tOverall = performance.now();
   activityCounters.fetches += 1;
@@ -2383,6 +2481,10 @@ export async function browserOpenAndExtract({ url, maxChars: requestedMaxChars, 
   try {
     const rawResult = await operation.run(async () => {
       let hint = null;
+      // The DOM-resolved domain hint (or the override). Tracked apart from
+      // `hint`, which falls back to the wildcard so unmatched pages still get
+      // its waitForSelector / stabilizeStrategy during wait + stabilize.
+      let matchedHint = null;
       let hintCandidates = [];
       let hintNote = "";
       let hints = [];
@@ -2423,47 +2525,20 @@ export async function browserOpenAndExtract({ url, maxChars: requestedMaxChars, 
       const hasRequestScript = typeof requestScript === "string" && requestScript.trim().length > 0;
       const managedCandidates = hintOverride ? [] : findMatchingManagedHints(url, managedEntries);
       const mayNeedScript = hasRequestScript || managedCandidates.length > 0 || Boolean(hint?.script) || hintCandidates.some((h) => h?.script);
-      if (cached && !mayNeedScript && hint?.flow?.length && isSnapshotReplayableFlow(hint.flow)) {
-        const tCache = performance.now();
-        const replayed = await operation.wait("cached_flow_replay", () => replayFlowFromSnapshot({
+      if (cached && !mayNeedScript) {
+        const served = await serveFromCachedHtml({
           url,
           html: cached,
           hint,
+          hintCandidates,
           maxChars,
           debug,
           hintNote,
           defaultExtractSkipSelectors,
           config: manager.config,
-          signal: operation.signal
-        }));
-        if (debug) console.log(`[web_fetch] [${url}] cached flow replay: ${Math.round(performance.now() - tCache)}ms (browser skipped)`);
-        return replayed;
-      }
-      if (cached && !mayNeedScript && !(hint?.flow?.length)) {
-        const tCache = performance.now();
-        const extracted = await operation.wait("cached_html_extraction", () => extractTextFromHtml({
-          html: cached,
-          url,
-          maxChars,
-          fallbackTitle: "",
-          hint,
-          browserText: "",
-          debug,
-          defaultExtractSkipSelectors,
-          config: manager.config,
-          signal: operation.signal
-        }));
-        const links = extractLinksFromHtml({ html: cached, url });
-        let finalText = withTruncationNote(extracted.text || "", extracted);
-        if (hintNote) {
-          finalText = `${hintNote}\n\n${finalText}`;
-        }
-        if (debug) console.log(`[web_fetch] [${url}] cached-html extraction: ${Math.round(performance.now() - tCache)}ms (browser skipped)`);
-        return {
-          ...extracted,
-          text: finalText,
-          ...(links.length ? { links } : {})
-        };
+          operation
+        });
+        if (served) return served;
       }
 
       return manager.withPageSlot(async () => {
@@ -2513,9 +2588,10 @@ export async function browserOpenAndExtract({ url, maxChars: requestedMaxChars, 
           }
 
           t = performance.now();
-          hint = hintOverride
+          matchedHint = hintOverride
             ? hintOverride
             : await withPageTimeout("resolve_hint_dom", () => firstMatchingHint(page, hintCandidates));
+          hint = matchedHint || getWildcardHint(hints);
           debugLog("resolve_hint_dom", t);
 
           const waitSelectors = Array.isArray(hint?.default?.waitForSelector)
@@ -2598,8 +2674,10 @@ export async function browserOpenAndExtract({ url, maxChars: requestedMaxChars, 
               hintNote = `⚠ requireSelector "${hint.requireSelector}" not found on this page — hint did not apply`;
               hint = null;
             }
-          } else if (!hint && hintCandidates.length) {
-            hint = await withPageTimeout("resolve_hint_dom_final", () => firstMatchingHint(page, hintCandidates));
+          } else if (!matchedHint && hintCandidates.length) {
+            // requireSelector elements can render late: retry after stabilization.
+            matchedHint = await withPageTimeout("resolve_hint_dom_final", () => firstMatchingHint(page, hintCandidates));
+            if (matchedHint) hint = matchedHint;
           }
           debugLog("resolve_hint_dom_final", t);
 
@@ -2861,7 +2939,7 @@ export async function browserCaptureScreenshot({
 
   try {
     const result = await manager.withPageSlot(async () => {
-    const { page, browser: usedBrowser, rollbackNotes = [] } = await resolveBrowserParam({ browser }, manager.config, manager, { allowedMcpBrowsers });
+    const { page, browser: usedBrowser, ownership = "agent", rollbackNotes = [] } = await resolveBrowserParam({ browser }, manager.config, manager, { allowedMcpBrowsers });
 
     try {
       if (viewport && typeof viewport === "object" && viewport.width) {
@@ -2911,17 +2989,17 @@ export async function browserCaptureScreenshot({
 
       let screenshot;
       try {
-        screenshot = await Promise.race([
-          page.screenshot({
-            type: normalizedFormat,
-            encoding: "base64",
-            ...captureArea,
-            ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
-          }),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error(`Screenshot timed out after ${timeoutMs}ms`)), timeoutMs)
-          )
-        ]);
+        // This tab exists only for this capture, so on a visible browser it may
+        // be brought forward to get painted (plan 90 E8); PageCapture also
+        // primes the raster for full-page shots (E2).
+        const capture = new PageCapture(page, { headed: ownership === "user", timeoutMs });
+        await capture.ensurePaintedOwnTab();
+        screenshot = await capture.screenshot({
+          type: normalizedFormat,
+          encoding: "base64",
+          ...captureArea,
+          ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
+        });
       } catch (error) {
         console.error(`📸  url screenshot failed: url=${url} dims=${dimensions.fullWidth}x${dimensions.fullHeight} error=${String(error?.message || error)}`);
         if (error?.stack) console.error(`📸  stack: ${String(error.stack).slice(0, 500)}`);
@@ -2986,7 +3064,7 @@ export async function browserCaptureCropScreenshot({
 
   try {
     const result = await manager.withPageSlot(async () => {
-    const { page, browser: usedBrowser, rollbackNotes = [] } = await resolveBrowserParam({ browser }, manager.config, manager, { allowedMcpBrowsers });
+    const { page, browser: usedBrowser, ownership = "agent", rollbackNotes = [] } = await resolveBrowserParam({ browser }, manager.config, manager, { allowedMcpBrowsers });
 
     try {
       if (viewport && typeof viewport === "object" && viewport.width) {
@@ -3066,19 +3144,16 @@ export async function browserCaptureCropScreenshot({
 
       let screenshot;
       try {
-        screenshot = await Promise.race([
-          page.screenshot({
-            type: normalizedFormat,
-            encoding: "base64",
-            fullPage: false,
-            clip: cropRect,
-            captureBeyondViewport: true,
-            ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
-          }),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error(`Screenshot timed out after ${timeoutMs}ms`)), timeoutMs)
-          )
-        ]);
+        const capture = new PageCapture(page, { headed: ownership === "user", timeoutMs });
+        await capture.ensurePaintedOwnTab();
+        screenshot = await capture.screenshot({
+          type: normalizedFormat,
+          encoding: "base64",
+          fullPage: false,
+          clip: cropRect,
+          captureBeyondViewport: true,
+          ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
+        });
       } catch (error) {
         console.error(`📸  url crop failed: url=${url} final=${cropRect.x},${cropRect.y} ${cropRect.width}x${cropRect.height} error=${String(error?.message || error)}`);
         if (error?.stack) console.error(`📸  stack: ${String(error.stack).slice(0, 500)}`);

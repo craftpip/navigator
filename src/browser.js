@@ -391,23 +391,32 @@ export class BrowserManager {
     this.grantPageSlotWaiters();
   }
 
+  /**
+   * Run `task` holding one page slot. An abort rejects the CALLER at once,
+   * but the slot is released only when the task itself settles: a task that
+   * keeps running after its caller gave up still holds a page, and freeing
+   * its slot early let the page limit be exceeded. Every task settles
+   * (page ops are bounded by their own timeouts), so the slot never leaks.
+   */
   async withPageSlot(task, { signal, timeoutMs = null } = {}) {
     await this.acquirePageSlot({ signal, timeoutMs });
+    if (signal?.aborted) {
+      this.releasePageSlot();
+      throw signal.reason || new Error("Page operation aborted");
+    }
+    const taskPromise = Promise.resolve().then(task);
+    taskPromise.then(() => this.releasePageSlot(), () => this.releasePageSlot());
+    if (!signal) return await taskPromise;
     let onAbort;
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason || new Error("Page operation aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
     try {
-      if (!signal) return await task();
-      if (signal.aborted) throw signal.reason || new Error("Page operation aborted");
-
-      const abortPromise = new Promise((_, reject) => {
-        onAbort = () => reject(signal.reason || new Error("Page operation aborted"));
-        signal.addEventListener("abort", onAbort, { once: true });
-        if (signal.aborted) onAbort();
-      });
-      const taskPromise = Promise.resolve().then(task);
       return await Promise.race([taskPromise, abortPromise]);
     } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-      this.releasePageSlot();
+      signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -844,11 +853,28 @@ export class BrowserManager {
       return state.browser;
     }
 
+    // Concurrent first uses share ONE connect. Without this each caller ran
+    // its own puppeteer.connect and every Browser but the last was dropped
+    // from _addOnState while staying connected — a leaked gateway client.
+    if (!this._addOnConnecting) this._addOnConnecting = new Map();
+    const inflight = this._addOnConnecting.get(stateKey);
+    if (inflight) return inflight;
+    const connecting = this._connectAddOn(addOnEntry, stateKey);
+    this._addOnConnecting.set(stateKey, connecting);
+    const clear = () => {
+      if (this._addOnConnecting.get(stateKey) === connecting) this._addOnConnecting.delete(stateKey);
+    };
+    connecting.then(clear, clear);
+    return connecting;
+  }
+
+  async _connectAddOn(addOnEntry, stateKey) {
+
     // navigator-cdp add-ons dial OUR /browser/<name> CDP gateway (the extension
     // dials us over /relay); plain cdp add-ons dial their configured endpoint.
     const isRelay = addOnEntry.type === "navigator-cdp";
     const endpoint = isRelay
-      ? relayServer.gatewayWsUrl(addOnEntry.name)
+      ? relayServer.internalGatewayUrl(addOnEntry.name)
       : addOnEntry.cdpUrl;
     const usesHttp = !isRelay && /^https?:\/\//i.test(String(endpoint || ""));
     // Relay add-ons (navigator-cdp) are the USER's real browser window — never
@@ -864,18 +890,27 @@ export class BrowserManager {
     // (180s) and devtools calls wedge for minutes. Race the connect against a
     // fail-fast deadline so the caller can error and retry instead.
     const connectTimeoutMs = Math.max(1000, Math.min(Number(this.config?.browserOpTimeoutMs) || 60000, 5000));
-    const browser = await raceWithTimeout(
-      puppeteer.connect({
-        defaultViewport: isRelay
-          ? null
-          : { width: MONITOR_WIDTH, height: MONITOR_HEIGHT },
-        ...(usesHttp
-          ? { browserURL: endpoint }
-          : { browserWSEndpoint: endpoint }),
-      }),
-      connectTimeoutMs,
-      `Timed out connecting to add-on "${addOnEntry.name}" after ${connectTimeoutMs}ms (extension may be reconnecting)`
-    );
+    const connect = puppeteer.connect({
+      defaultViewport: isRelay
+        ? null
+        : { width: MONITOR_WIDTH, height: MONITOR_HEIGHT },
+      ...(usesHttp
+        ? { browserURL: endpoint }
+        : { browserWSEndpoint: endpoint }),
+    });
+    let browser;
+    try {
+      browser = await raceWithTimeout(
+        connect,
+        connectTimeoutMs,
+        `Timed out connecting to add-on "${addOnEntry.name}" after ${connectTimeoutMs}ms (extension may be reconnecting)`
+      );
+    } catch (error) {
+      // A connect that completes after the deadline is nobody's: disconnect
+      // it instead of leaving a gateway client attached forever.
+      Promise.resolve(connect).then((late) => { try { late?.disconnect?.(); } catch {} }, () => {});
+      throw error;
+    }
 
     // Store state (disconnect-only: never close a browser we don't own)
     this._addOnState.set(stateKey, { browser, owned: false, connected: true });
@@ -1056,17 +1091,24 @@ export class BrowserManager {
     // Track the most specific per-candidate failure so the caller can report
     // WHY adoption failed (backend + reason) instead of a bare "unknown
     // targetId", which is indistinguishable from a genuinely wrong id.
+    // `notFound` stays true only while every searched browser answered "no
+    // such target"; any other failure (connect, attach, timeout) means the
+    // tab may well exist and adoption merely failed — callers must not
+    // treat that id as free to bind to a new tab.
     let lastFailure = null;
+    let notFound = true;
     for (const entry of candidates) {
       let browser;
       try {
         browser = await this._ensureAddOnConnection(entry);
       } catch {
         lastFailure = { backend: entry.name, reason: "backend connect failed" };
+        notFound = false;
         continue;
       }
       if (!browser || !browser.connected) {
         lastFailure = { backend: entry.name, reason: "backend not connected" };
+        notFound = false;
         continue;
       }
 
@@ -1081,6 +1123,7 @@ export class BrowserManager {
           tid
         );
         if (!res || !res.found || !res.attached) {
+          if (res?.found || res?.reason !== "target not found") notFound = false;
           lastFailure = { backend: gotBackend, reason: res?.reason || "attach not available" };
           continue;
         }
@@ -1111,7 +1154,14 @@ export class BrowserManager {
       let page = null;
       while (Date.now() < deadline) {
         try {
-          const pages = await browser.pages();
+          // pages() waits for every target's Page to initialize, and a tab
+          // stuck mid-navigation can hold that up for a minute or more — never
+          // let one call outlive the polling window (plan 88 case 9).
+          let pagesTimer;
+          const pages = await Promise.race([
+            browser.pages(),
+            new Promise((_, reject) => { pagesTimer = setTimeout(() => reject(new Error("pages() timed out")), Math.max(50, deadline - Date.now())); })
+          ]).finally(() => clearTimeout(pagesTimer));
           // Match on the CDP target id, not URL — the user frequently has several
           // tabs open to the same page (e.g. multiple boniface.pe/eira tabs), so
           // URL matching would drive the wrong one. Never fall back to a wrong
@@ -1127,9 +1177,13 @@ export class BrowserManager {
       if (page) {
         return { page, backend: gotBackend };
       }
+      // The target exists (relay attached it / CDP lists it) but no Page
+      // materialized in time: an adoption failure, not a missing tab.
+      notFound = false;
+      lastFailure = { backend: gotBackend, reason: "attached but the page did not appear in time" };
     }
 
-    return lastFailure ? { page: null, backend: lastFailure.backend, failure: lastFailure.reason } : null;
+    return lastFailure ? { page: null, backend: lastFailure.backend, failure: lastFailure.reason, notFound } : null;
   }
 
   async _newChromiumPage() {
@@ -1970,12 +2024,15 @@ export async function resolveBrowserParam(args = {}, config = null, manager = nu
     }
   }
 
-  // No explicit browser: the chain below picks the first healthy add-on and
-  // falls back to chromium. Resolution is deliberately not narrowed to the
-  // allow-list (that would change resolution semantics), so the post-checks
-  // here are what enforce the key against wherever it actually landed.
+  // No explicit browser: the chain picks the first healthy add-on the key may
+  // use and falls back to chromium. The chain is narrowed to the allow-list
+  // BEFORE anything is opened: checking after the fact opened (and flashed) a
+  // tab in a browser the key may not use — possibly the user's real window —
+  // and then stopped, so allowed browsers later in the chain were never tried.
   const rollbackNotes = [];
-  const candidates = mgr._effectiveAddOns().filter((b) => !roles || b.role.some((r) => roles.has(r)));
+  const candidates = mgr._effectiveAddOns()
+    .filter((b) => !roles || b.role.some((r) => roles.has(r)))
+    .filter((b) => !allowed || allowed.has(String(b.name || "").toLowerCase()));
   for (const entry of candidates) {
     if (entry.type === "navigator-cdp" && entry.status !== "connected") {
       rollbackNotes.push(`${entry.name}: ${entry.status}`);
@@ -1983,17 +2040,8 @@ export async function resolveBrowserParam(args = {}, config = null, manager = nu
     }
     try {
       const page = await mgr._connectAddOnPage(entry);
-      if (allowed && !allowed.has(entry.name.toLowerCase())) {
-        // Close before refusing — otherwise a denied key would leave a live
-        // page (or a visible tab on a user relay browser) behind on every call.
-        try { await page.close(); } catch { /* already gone */ }
-        denied(entry.name);
-      }
       return { page, browser: entry.name, ownership: browserOwnership(entry.type), rollbackNotes };
-    } catch (error) {
-      // A permission refusal is a final answer, not a down add-on — let it out
-      // instead of recording it as a rollback note and falling through.
-      if (allowed && /is not permitted for this API key/.test(String(error?.message || ""))) throw error;
+    } catch {
       rollbackNotes.push(`${entry.name}: down`);
     }
   }

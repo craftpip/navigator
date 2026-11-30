@@ -24,6 +24,7 @@ import { listMcpApiKeys } from "./db.js";
 import { recordMcpCall } from "./activity.js";
 import { recordCdpConnection } from "./search.js";
 import { relayServer } from "./relay-server.js";
+import { inspectCdpClientFrame } from "./url-policy.js";
 
 export const CDP_PATH_RE = /^\/cdp\/([^/]+)$/;
 const BACKEND_DIAL_TIMEOUT_MS = 10_000;
@@ -31,6 +32,27 @@ const BACKEND_DIAL_TIMEOUT_MS = 10_000;
 const SHARED_CHROMIUM_CAP = 3;
 // Plan 60 K3 — how often live /cdp pipes are re-authorised against the DB.
 const CDP_PIPE_RECHECK_MS = 15_000;
+
+/**
+ * Shared-Chromium slot accounting: launched browsers live in
+ * manager._sharedBrowsers; launches still in flight are counted here so the
+ * cap check and the reservation happen in one synchronous step.
+ */
+export const sharedChromiumSlots = {
+  launching: 0,
+  reserve(manager) {
+    if ((manager._sharedBrowsers?.size || 0) + this.launching >= SHARED_CHROMIUM_CAP) return null;
+    this.launching += 1;
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        this.launching -= 1;
+      }
+    };
+  }
+};
 
 /** Mirror of parseAllowedTools (mcp-server.js) for the allowed_browsers column. */
 export function parseAllowedBrowsers(value) {
@@ -126,6 +148,75 @@ export function checkBrowserAccess(record, browserName) {
   return allowed.includes(browserName);
 }
 
+function presentedKeyOf(req, url) {
+  const queryKey = String(url.searchParams.get("key") || "").trim();
+  return queryKey || getMcpApiKey(req.headers);
+}
+
+function isInternalKey(presented, internalKey) {
+  if (!presented || !internalKey) return false;
+  return Boolean(matchKey(presented, [String(internalKey)]));
+}
+
+/**
+ * The raw-CDP access policy (plan 84 §1) — ONE function for every surface
+ * that hands a client raw CDP on a browser: /cdp/<name> (cdp-share) and the
+ * relay gateway /browser/<name>. Steps, in order:
+ *   0. navigator's own internal key (CONSOLE_API_KEY, the key the relay
+ *      gateway URL carries for navigator's in-process puppeteer) — full
+ *      access, independent of ENABLE_CDP_SHARING and allow-lists;
+ *   1. ENABLE_CDP_SHARING must be on for any external client;
+ *   2. key extraction + constant-time match + DB row (authorizeCdpKey);
+ *   3. browser resolution (unknown name → 404);
+ *   4. allowed_browsers grant on the resolved name (→ 403).
+ * @returns {{ status, error, key?, record? } | { key, record, internal, backend }}
+ */
+export function authorizeCdpAccess({ req, url, browserName, manager, internalKey = null }) {
+  const config = manager.config;
+  const presented = presentedKeyOf(req, url);
+  if (isInternalKey(presented, internalKey)) {
+    return { key: presented, record: null, internal: true, backend: resolveCdpBrowser(manager, browserName) };
+  }
+  // loadConfig always sets a boolean (default true); only an explicit false
+  // disables sharing, so hand-built configs without the key keep working.
+  if (config.enableCdpSharing === false) {
+    return { status: 403, error: "CDP sharing is disabled (ENABLE_CDP_SHARING=0)" };
+  }
+  const auth = authorizeCdpKey(req, url, config);
+  if (auth.status) return auth;
+  const backend = resolveCdpBrowser(manager, browserName);
+  if (!backend) return { status: 404, error: `Unknown browser "${browserName}"`, key: auth.key, record: auth.record };
+  if (!checkBrowserAccess(auth.record, backend.name)) {
+    return { status: 403, error: `API key has no CDP access to browser "${backend.name}"`, key: auth.key, record: auth.record };
+  }
+  return { key: auth.key, record: auth.record, internal: false, backend };
+}
+
+/**
+ * Relay gateway (/browser/<name>) admission — the `gatewayAuth` hook the
+ * relay calls on every upgrade. Same policy as /cdp (authorizeCdpAccess);
+ * an external client that passes is registered as a live pipe so the
+ * periodic recheck closes it when its key is revoked or narrowed.
+ * Returns null/undefined to accept silently, `{ status, error }` to refuse,
+ * or `{ onAccept(ws) }` to accept and track the socket.
+ */
+export function authorizeRelayGateway({ req, url, browserName, manager, internalKey = null }) {
+  const out = authorizeCdpAccess({ req, url, browserName, manager, internalKey });
+  if (out.status) {
+    auditCdpConnection({ ip: clientIp(req), record: out.record || null, browserName, ok: false, error: `gateway: ${out.error}` });
+    return { status: out.status, error: out.error };
+  }
+  if (out.internal) return null;
+  const ip = clientIp(req);
+  const name = out.backend?.name || browserName;
+  return {
+    onAccept: (ws) => {
+      auditCdpConnection({ ip, record: out.record, browserName: name, ok: true });
+      registerCdpPipe(ws, out.key, name, ip, manager);
+    }
+  };
+}
+
 // K3: active /cdp pipes, keyed by the external ws. The upgrade gate runs
 // once; this registry lets recheckCdpPipes() re-run steps 4–5 against the
 // live DB/config so a revoked key, a narrowed allowed_browsers, or a removed
@@ -137,9 +228,27 @@ const activeCdpPipes = new Map(); // ws -> { presentedKey, browserName, ip }
  * Track an established /cdp pipe so it can be re-authorised later (plan 60
  * K3). Registers with the externally-facing ws and forgets it on close.
  */
-export function registerCdpPipe(ws, presentedKey, browserName, ip = null) {
+export function registerCdpPipe(ws, presentedKey, browserName, ip = null, manager = null) {
   activeCdpPipes.set(ws, { presentedKey, browserName, ip });
   ws.once("close", () => activeCdpPipes.delete(ws));
+  if (manager) ensureCdpPipeRecheck(manager);
+}
+
+let recheckTimer = null;
+
+/**
+ * Start the periodic re-authorisation sweep once per process (idempotent).
+ * Both /cdp pipes and relay-gateway clients are swept by the same timer, so
+ * a gateway client is covered even when it is the only raw CDP client.
+ */
+export function ensureCdpPipeRecheck(manager) {
+  if (recheckTimer) return;
+  recheckTimer = setInterval(() => {
+    try {
+      recheckCdpPipes(manager);
+    } catch {}
+  }, CDP_PIPE_RECHECK_MS);
+  recheckTimer.unref?.();
 }
 
 /**
@@ -161,7 +270,9 @@ export function recheckCdpPipes(manager) {
       let record = null;
       const keys = Array.isArray(config.mcpApiKeys) ? config.mcpApiKeys : [];
       const key = matchKey(pipe.presentedKey, keys);
-      if (!key) {
+      if (config.enableCdpSharing === false) {
+        denied = "CDP sharing disabled";
+      } else if (!key) {
         denied = "API key revoked";
       } else {
         try {
@@ -316,7 +427,7 @@ async function dialAddOnCdp(cdpUrl) {
  * Exactly-once teardown: first close/error wins, both sockets die, then
  * `cleanup` runs (disconnect/close the owned backend handle).
  */
-function pipeSockets(external, backend, label, cleanup) {
+export function pipeSockets(external, backend, label, cleanup, { inspectInbound = null } = {}) {
   let done = false;
   const teardown = (reason) => {
     if (done) return;
@@ -338,6 +449,13 @@ function pipeSockets(external, backend, label, cleanup) {
   };
   external.on("message", (data, isBinary) => {
     try {
+      if (inspectInbound) {
+        const verdict = inspectInbound(data);
+        if (!verdict.forward) {
+          if (verdict.reply && external.readyState === WebSocket.OPEN) external.send(verdict.reply);
+          return;
+        }
+      }
       if (backend.readyState === WebSocket.OPEN) backend.send(data, { binary: Boolean(isBinary) });
     } catch {
       teardown("backend send failed");
@@ -424,7 +542,8 @@ function relayUnavailable(backend) {
  * key that made it.
  */
 class CdpUpgradeAttempt {
-  constructor({ req, socket, head, wss, browserName, logToolError }) {
+  constructor({ req, socket, head, wss, browserName, logToolError, manager = null }) {
+    this.manager = manager;
     this.req = req;
     this.socket = socket;
     this.head = head;
@@ -456,7 +575,7 @@ class CdpUpgradeAttempt {
     safeHandleUpgrade(this.wss, this.req, this.socket, this.head, (ws) => {
       recordCdpConnection();
       auditCdpConnection({ ip: this.ip, record: this.record, browserName: this.browserName, ok: true });
-      registerCdpPipe(ws, this.key, this.browserName, this.ip);
+      registerCdpPipe(ws, this.key, this.browserName, this.ip, this.manager);
       onWs(ws);
     }, onUpgradeFailed);
   }
@@ -479,12 +598,7 @@ export function initCdpSharing({ server, manager, logToolError }) {
   // Plan 60 K3: re-authorise established pipes periodically so a revoked
   // key / narrowed allowed_browsers / removed browser closes them (a client
   // whose key dies mid-pipe should not keep forwarding forever).
-  const recheckTimer = setInterval(() => {
-    try {
-      recheckCdpPipes(manager);
-    } catch {}
-  }, CDP_PIPE_RECHECK_MS);
-  recheckTimer.unref();
+  ensureCdpPipeRecheck(manager);
 
   server.on("upgrade", (req, socket, head) => {
     let url;
@@ -502,30 +616,21 @@ export function initCdpSharing({ server, manager, logToolError }) {
       try { socket.destroy(); } catch {}
       return;
     }
-    const attempt = new CdpUpgradeAttempt({ req, socket, head, wss, browserName, logToolError });
+    const attempt = new CdpUpgradeAttempt({ req, socket, head, wss, browserName, logToolError, manager });
 
     (async () => {
-      // Gate steps 1–3: key
-      const auth = authorizeCdpKey(req, url, config);
-      if (auth.status) {
-        attempt.reject(auth.status, auth.error);
+      // The shared raw-CDP policy (authorizeCdpAccess): key, then resolution
+      // before access (plan §7.7) so unknown names 404 even for restricted
+      // keys, then the allowed_browsers grant. /cdp takes no internal key —
+      // navigator's own key only opens the relay gateway.
+      const access = authorizeCdpAccess({ req, url, browserName, manager });
+      if (access.key) attempt.authenticated(access);
+      if (access.status) {
+        attempt.reject(access.status, access.error);
         return;
       }
-      attempt.authenticated(auth);
-      // Gate step 5 then 4 (plan §7.7): resolution before access, so
-      // unknown names 404 even for restricted keys and stale names in
-      // allowed_browsers simply stop resolving instead of 403ing.
-      const backend = resolveCdpBrowser(manager, browserName);
-      if (!backend) {
-        attempt.reject(404, `Unknown browser "${browserName}"`);
-        return;
-      }
+      const backend = access.backend;
       attempt.browserName = backend.name;
-      // Gate step 4: per-key browser access (exact name match, NULL = all)
-      if (!checkBrowserAccess(auth.record, backend.name)) {
-        attempt.reject(403, `API key has no CDP access to browser "${backend.name}"`);
-        return;
-      }
 
       try {
         if (backend.type === "navigator-cdp") {
@@ -539,7 +644,10 @@ export function initCdpSharing({ server, manager, logToolError }) {
         }
 
         if (backend.type === "inbuilt") {
-          if (manager._sharedBrowsers.size >= SHARED_CHROMIUM_CAP) {
+          // Reserve the slot synchronously, before the launch await, so
+          // concurrent upgrades cannot all pass the check and exceed the cap.
+          const slot = sharedChromiumSlots.reserve(manager);
+          if (!slot) {
             attempt.reject(429, `Too many concurrent shared Chromium sessions (cap ${SHARED_CHROMIUM_CAP})`);
             return;
           }
@@ -549,6 +657,9 @@ export function initCdpSharing({ server, manager, logToolError }) {
           } catch (err) {
             attempt.reject(502, `Could not launch shared Chromium: ${err?.message || err}`);
             return;
+          } finally {
+            // Once launched the browser counts in manager._sharedBrowsers.
+            slot.release();
           }
           const endpoint = shared.wsEndpoint();
           let upstream;
@@ -559,8 +670,13 @@ export function initCdpSharing({ server, manager, logToolError }) {
             attempt.reject(502, `Could not reach shared Chromium: ${err?.message || err}`);
             return;
           }
+          // The shared Chromium runs on navigator's own host: every client
+          // frame goes through the raw-CDP command policy (file:// URLs,
+          // host-file methods) before it reaches the browser.
           attempt.accept(
-            (ws) => pipeSockets(ws, upstream, backend.name, () => manager.closeSharedBrowser(shared)),
+            (ws) => pipeSockets(ws, upstream, backend.name, () => manager.closeSharedBrowser(shared), {
+              inspectInbound: (data) => inspectCdpClientFrame(data)
+            }),
             () => {
               try { upstream.close(); } catch {}
               manager.closeSharedBrowser(shared).catch(() => {});

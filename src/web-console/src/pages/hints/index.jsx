@@ -149,7 +149,7 @@ export function Hints() {
             <span>Page type</span>
             <span>Path</span>
             <span>Comment</span>
-            <span>Test</span>
+            <span>Test URLs</span>
             <span />
           </div>
           {rows.length ? (

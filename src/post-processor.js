@@ -93,9 +93,12 @@ export function _resetConcurrencyForTests() {
   postProcessorGate.reset();
 }
 
-function truncateTail(text, maxChars) {
+// Keep the HEAD of an over-long input: the title, lead and main content come
+// first on a page; the tail is footers and related links. (Keeping the last
+// maxChars fed models the page footer and dropped the article.)
+function truncateHead(text, maxChars) {
   if (!text || text.length <= maxChars) return text || "";
-  return text.slice(-maxChars);
+  return text.slice(0, maxChars);
 }
 
 async function requestWithTimeout(url, options, timeoutMs, signal, readResponse) {
@@ -332,7 +335,7 @@ export async function runPostProcessor({ text, html, screenshot, model, config, 
       const preparedHtml = String(html ?? text ?? "").slice(0, MINERU_MAX_INPUT_CHARS);
       return await transport(entry, preparedHtml, config, debug, signal);
     }
-    const prepared = truncateTail(html ?? text ?? "", entry.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS);
+    const prepared = truncateHead(html ?? text ?? "", entry.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS);
     return await transport(entry, prepared, config, debug, signal);
   } finally {
     postProcessorGate.release();

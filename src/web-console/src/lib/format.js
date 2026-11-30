@@ -119,3 +119,11 @@ export function postProcessorIdLabel(postProcessorModels, id) {
   const entry = (postProcessorModels || []).find((item) => item.id === id);
   return entry ? `${id} (${postProcessorKindLabel(entry)})` : `${id} (AI)`;
 }
+
+/** One-line access summary for an API key row: tools · CDP browsers · MCP browsers. */
+export function keyAccessSummary(key) {
+  const tools = key.allowedTools == null ? "all tools" : `${key.allowedTools.length} tools`;
+  const cdp = key.allowedBrowsers == null ? "all CDP browsers" : `${key.allowedBrowsers.length} CDP browsers`;
+  const mcp = key.allowedMcpBrowsers == null ? "all MCP browsers" : `${key.allowedMcpBrowsers.length} MCP browsers`;
+  return [tools, cdp, mcp].join(" · ");
+}

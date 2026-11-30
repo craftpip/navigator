@@ -1,7 +1,7 @@
-import { DEFAULT_SEARCH_ENABLED_ENGINES } from "./config.js";
+import { DEFAULT_SEARCH_ENABLED_ENGINES, DEFAULT_BROWSERS_JSON } from "./config.js";
 
 export const CONFIG_SCHEMA = [
-  { key: "BROWSERS", category: "backend", type: "json", fallback: '[{"name":"chromium","role":[]},{"name":"cloakbrowser","role":["default","search","fetch","screenshot","devtools"],"cdpUrl":"http://cloak-browser:9222"}]', applies: "hot", description: 'JSON array of browser entries. Each entry: {name, role:[], cdpUrl?, prompt?}. Roles: "default" (everything), "search" (web_search), "fetch" (web_fetch), "screenshot" (web_page_screenshot/ascii/svg), "devtools" (browser_* tools). Chromium is always present (no cdpUrl); an empty role array makes it a fallback/backup only. Add-ons (CloakBrowser, etc.) must provide a cdpUrl (ws:// endpoint or http:// CDP server). Optional prompt = agent-facing instruction shown in list_browsers (add-ons only).' },
+  { key: "BROWSERS", category: "backend", type: "json", fallback: '[{"name":"chromium","role":[]},{"name":"cloakbrowser","role":["default","search","fetch","screenshot","devtools"],"cdpUrl":"http://cloak-browser:9222"}]', applies: "hot", resetValue: DEFAULT_BROWSERS_JSON, description: 'JSON array of browser entries. Each entry: {name, role:[], cdpUrl?, prompt?}. Roles: "default" (everything), "search" (web_search), "fetch" (web_fetch), "screenshot" (web_page_screenshot/ascii/svg), "devtools" (browser_* tools). Chromium is always present (no cdpUrl); an empty role array makes it a fallback/backup only. Add-ons (CloakBrowser, etc.) must provide a cdpUrl (ws:// endpoint or http:// CDP server). Optional prompt = agent-facing instruction shown in list_browsers (add-ons only).' },
   { key: "HEADLESS", category: "backend", type: "boolean", fallback: true, applies: "hot", description: "Run browsers without a UI. Toggled automatically by the VNC control." },
   { key: "CHROME_PATH", category: "backend", type: "string", fallback: "/usr/bin/chromium", applies: "hot", description: "Path to the Chromium executable." },
   { key: "CHROME_USER_DATA_DIR", category: "backend", type: "string", fallback: "/data/chrome", applies: "hot", description: "Persistent Chrome profile directory." },
@@ -48,7 +48,7 @@ export const CONFIG_SCHEMA = [
   { key: "HANG_RESTART_TIMEOUT_MS", category: "ops", type: "number", fallback: 120000, applies: "hot", description: "Hang threshold for forced restart (ms)." },
 
   { key: "ENABLE_WEB_CONSOLE", category: "console", type: "boolean", fallback: true, applies: "hot", description: "Serve the web console at /console." },
-  { key: "ENABLE_HTTP_HEALTH", category: "console", type: "boolean", fallback: false, applies: "hot", description: "Serve /health and /stats." },
+  { key: "ENABLE_HTTP_HEALTH", category: "console", type: "boolean", fallback: false, applies: "hot", description: "Start the HTTP server for /health, /stats and the console even when ENABLE_HTTP_MCP is off. It does not gate those routes once the server is up." },
   { key: "ENABLE_HTTP_MCP", category: "console", type: "boolean", fallback: false, applies: "hot", description: "Serve the MCP endpoint at /mcp." },
   { key: "MCP_ALLOW_UNAUTHENTICATED", category: "console", type: "boolean", fallback: true, applies: "hot", description: "Allow /mcp requests without an API key." },
   { key: "ENABLE_CDP_SHARING", category: "console", type: "boolean", fallback: true, applies: "hot", description: "Expose configured browsers as authenticated CDP endpoints at /cdp/<browser>?key= (plan 55). CDP always requires a valid API key." },
@@ -66,3 +66,13 @@ export const CONFIG_SCHEMA = [
 
   { key: "POST_PROCESSOR_MODELS", category: "extractor", type: "string", fallback: "[]", applies: "hot", description: 'JSON array of post-processor models, e.g. [{"id":"reader_lm","label":"reader-lm-0.5b","model":"jinaai/reader-lm-0.5b","baseUrl":"http://host.docker.internal:8000/v1"}]. Each id becomes an "AI Model" option in the extractor/post-processor dropdowns. Each entry accepts an optional kind: "chat" (default; OpenAI-compatible /chat/completions), "mineru" (POST {html} to baseUrl/extract), or "api" (custom endpoint with body/outputField). Per-entry timeoutMs/maxInputChars/maxTokens override defaults. reader-lm weights are CC-BY-NC-4.0 non-commercial; the MinerU-HTML model carries the Tencent Hunyuan Community License. (Legacy names: AI_EXTRACTOR_MODELS, READER_LM_MODELS.)' }
 ];
+
+/**
+ * The value a key takes when it is absent from .env — what startup computes,
+ * which may differ from `fallback` (an example shown in the console). Every
+ * "unset" path uses this: the console reset and external .env reconcile.
+ */
+export function unsetValueFor(entry) {
+  if (!entry) return undefined;
+  return Object.hasOwn(entry, "resetValue") ? entry.resetValue : entry.fallback;
+}

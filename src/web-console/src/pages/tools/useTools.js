@@ -1,17 +1,31 @@
 import { useEffect, useState } from "react";
 import { formatMs } from "../../lib/format.js";
-import { list } from "../../lib/request.js";
+import { list, request } from "../../lib/request.js";
 import { extractToolResult } from "./extract.js";
 
 let clientKeyPromise = null;
+/**
+ * The console's MCP key, fetched once and reused. A failed fetch is not
+ * cached: the next request asks again instead of running keyless until reload.
+ */
 function getClientKey() {
   if (!clientKeyPromise) {
-    clientKeyPromise = fetch("/console/mcp-client-key")
-      .then((res) => res.json())
-      .then((data) => (data && data.ok && data.key) || "")
-      .catch(() => "");
+    clientKeyPromise = request("/console/mcp-client-key")
+      .then((data) => {
+        if (!(data && data.ok && data.key)) throw new Error("no key");
+        return data.key;
+      })
+      .catch(() => {
+        clientKeyPromise = null;
+        return "";
+      });
   }
   return clientKeyPromise;
+}
+
+/** A legacy alias param (e.g. web_search `query`) is accepted but not offered in the form. */
+function isAliasParam(schema) {
+  return /^(legacy )?alias for /i.test(String(schema?.description || ""));
 }
 
 export function useTools() {
@@ -29,40 +43,31 @@ export function useTools() {
     loadBrowserOptions();
   }, []);
 
+  // Browser choices: the server's own list (/health), else list_browsers;
+  // chromium is added only when neither source named it, so the fallback can run.
   const loadBrowserOptions = async () => {
+    const opts = [];
     try {
-      const res = await fetch("/health");
-      const data = await res.json();
-      const list = data?.browsers || data?.addOns && Object.entries(data.addOns).map(([name, info]) => ({ name, ...info })) || [];
-      const opts = [];
-      if (Array.isArray(data?.browsers)) {
-        for (const b of data.browsers) {
-          if (b.name) opts.push({ name: b.name, status: b.status || (b.connected ? "connected" : "available"), connected: Boolean(b.connected) });
-        }
+      const data = await request("/health");
+      for (const b of Array.isArray(data?.browsers) ? data.browsers : []) {
+        if (b.name) opts.push({ name: b.name, status: b.status || (b.connected ? "connected" : "available"), connected: Boolean(b.connected) });
       }
-      if (!opts.find((b) => b.name === "chromium")) opts.unshift({ name: "chromium", status: "connected", connected: true });
-      if (!opts.length) {
-        // fallback via list_browsers tool
-        const mcp = await mcpRequest("tools/call", { name: "list_browsers", arguments: {} });
-        const text = mcp.json?.result?.content?.[0]?.text || "";
-        try {
-          const parsed = JSON.parse(text);
-          const blist = parsed.browsers || [];
-          for (const b of blist) opts.push({ name: b.name, status: b.status, connected: b.connected });
-        } catch {}
+      for (const r of data?.relay?.connected || []) {
+        opts.push({ name: r.name, status: "connected", connected: true });
       }
-      // ensure Chrome is present if not in list but available via health relay
-      if (data?.relay?.connected?.length) {
-        for (const r of data.relay.connected) {
-          if (!opts.find((b) => b.name === r.name)) opts.push({ name: r.name, status: "connected", connected: true });
-        }
-      }
-      // dedupe and sort: connected first, then available, then disconnected
-      const seen = new Set();
-      const uniq = opts.filter((b) => { if (seen.has(b.name)) return false; seen.add(b.name); return true; });
-      uniq.sort((a,b) => (b.connected - a.connected) || a.name.localeCompare(b.name));
-      setBrowserOptions(uniq);
     } catch {}
+    if (!opts.length) {
+      try {
+        const mcp = await mcpRequest("tools/call", { name: "list_browsers", arguments: {} });
+        const parsed = JSON.parse(mcp.json?.result?.content?.[0]?.text || "{}");
+        for (const b of parsed.browsers || []) opts.push({ name: b.name, status: b.status, connected: Boolean(b.connected) });
+      } catch {}
+    }
+    if (!opts.some((b) => b.name === "chromium")) opts.push({ name: "chromium", status: "connected", connected: true });
+    const seen = new Set();
+    const uniq = opts.filter((b) => (seen.has(b.name) ? false : seen.add(b.name)));
+    uniq.sort((a, b) => (b.connected - a.connected) || a.name.localeCompare(b.name));
+    setBrowserOptions(uniq);
   };
 
   const mcpRequest = async (method, params) => {
@@ -127,6 +132,7 @@ export function useTools() {
     for (const [name, schema] of Object.entries(
       tool.inputSchema?.properties || {},
     )) {
+      if (isAliasParam(schema)) continue;
       if (schema.default !== undefined) defaults[name] = schema.default;
       else if (schema.type === "boolean") defaults[name] = false;
       else if (schema.type === "array") defaults[name] = [];
@@ -144,7 +150,9 @@ export function useTools() {
     }));
 
   const activeTool = tools.find((item) => item.name === toolName) || null;
-  const props = activeTool?.inputSchema?.properties || {};
+  const props = Object.fromEntries(
+    Object.entries(activeTool?.inputSchema?.properties || {}).filter(([, schema]) => !isAliasParam(schema)),
+  );
   const form = forms[toolName] || {};
   const response = responses[toolName] || {
     output: "Select a tool and send a request.",

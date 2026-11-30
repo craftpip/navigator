@@ -45,18 +45,47 @@ var SpecialHandler = (function() {
     });
   }
 
+  /**
+   * Drop a CDP session; release chrome.debugger when it was the tab's last.
+   *
+   * The old guard was inverted (`tabId && !isTabAttached(tabId)` → detach(),
+   * which itself returns early for an unattached tab), so the debugger was
+   * never released and the "is debugging this browser" bar stayed up.
+   * Several sessions may share one tab — the debugger attachment is per tab —
+   * so it is released only when no session is left on it. The relay is told
+   * (`tab_detached`), exactly like a user-initiated detach, so it purges the
+   * session it would otherwise replay; the next attach re-attaches fresh.
+   * Detaching an unknown/already-gone session stays a no-op `{}` (idempotent
+   * cleanup — puppeteer's page.close() must not throw on a stale session).
+   */
   function targetDetachFromTarget(context) {
     var state = context._state;
     var params = context.params || {};
-    var sessionId = params.sessionId;
-    var targetId = params.targetId;
+    var sessionIds = [];
+    if (params.sessionId) {
+      sessionIds = [params.sessionId];
+    } else if (params.targetId && state.sessionIdToTargetId) {
+      state.sessionIdToTargetId.forEach(function(targetId, sessId) {
+        if (targetId === params.targetId) sessionIds.push(sessId);
+      });
+    }
 
-    return unmapSession(state, sessionId).then(function(tabId) {
-      if (tabId && !state.isTabAttached(tabId)) {
-        return DebuggerManager.detach(tabId);
-      }
-      { return {}; }
+    var tabIds = [];
+    sessionIds.forEach(function(sessId) {
+      var tabId = unmapSession(state, sessId);
+      if (tabId != null && tabIds.indexOf(tabId) === -1) tabIds.push(tabId);
     });
+
+    return Promise.all(tabIds.map(function(tabId) {
+      if (state.getSessionsForTab(tabId).length > 0) return null; // still in use
+      if (!state.isTabAttached(tabId)) return null;
+      return DebuggerManager.detach(tabId).then(function() {
+        try {
+          ConnectionManager.send({ type: 'tab_detached', tabId: tabId, reason: 'target_detached' });
+        } catch (e) {}
+        ConnectionManager.notify({ type: 'stateUpdate' });
+      });
+    })).then(function() { return {}; });
   }
 
   function targetCreateTarget(context) {
@@ -173,7 +202,10 @@ var SpecialHandler = (function() {
       return new Promise(function(resolve) {
         chrome.tabs.get(tabId, function(tab) {
           var finish = function() {
-            if (state) state.removeAttachedTab(tabId);
+            if (state) {
+              state.removeAttachedTab(tabId);
+              state.removeCDPCreatedTab(tabId);
+            }
             resolve({ success: true });
           };
           if (chrome.runtime.lastError || !tab || !tab.windowId) { finish(); return; }
@@ -326,52 +358,13 @@ var SpecialHandler = (function() {
   }
 
   /**
-   * Add an automation-created tab to the navigator tab group.
-   * Creates/finds the group named "Navigator" and puts the tab in it.
+   * Put an automation-created tab in the collapsed "Navigator: <name>" group
+   * of ITS OWN window (TabIsolation owns the grouping logic). The old version
+   * looked the group up in the first window chrome.tabs.query returned, so
+   * chrome.tabs.group dragged agent tabs into another window.
    */
-  function addTabToAutomationGroup(tabId, state) {
-    if (!chrome.tabGroups) return;
-    Config.getBrowserName(function(browserName) {
-      var groupName = 'Navigator: ' + (browserName || 'Chrome');
-      SpecialHandler.getOrCreateGroup(groupName, function(groupId) {
-        if (!groupId) return;
-        chrome.tabs.group({ tabIds: tabId, groupId: groupId }, function() {
-          if (chrome.runtime.lastError) {
-            Logger.warn('[TabGroup] Failed to group tab:', tabId, chrome.runtime.lastError.message);
-            return;
-          }
-          chrome.tabGroups.update(groupId, { collapsed: true }, function() {
-            if (chrome.runtime.lastError) {
-              Logger.warn('[TabGroup] Failed to collapse group:', chrome.runtime.lastError.message);
-            }
-          });
-        });
-      });
-    });
-  }
-
-  function getOrCreateGroup(groupName, callback) {
-    chrome.tabs.query({}, function(tabs) {
-      if (!tabs || tabs.length === 0) { callback(null); return; }
-      var windowId = tabs[0].windowId;
-      chrome.tabGroups.query({ windowId: windowId }, function(groups) {
-        if (chrome.runtime.lastError || !groups) { callback(null); return; }
-        var existing = CDPUtils.findGroupByName(groups, groupName);
-        if (existing) {
-          callback(existing.id);
-          return;
-        }
-        chrome.tabs.group({ createProperties: { windowId: windowId } }, function(groupId) {
-          if (chrome.runtime.lastError || !groupId) { callback(null); return; }
-          chrome.tabGroups.update(groupId, { title: groupName, color: CDPUtils.getGroupColor() }, function() {
-            if (chrome.runtime.lastError) {
-              Logger.warn('[TabGroup] Failed to title group:', chrome.runtime.lastError.message);
-            }
-            callback(groupId);
-          });
-        });
-      });
-    });
+  function addTabToAutomationGroup(tabId) {
+    TabIsolation.groupTab(tabId);
   }
 
   function mapSession(state, sessionId, tabId, targetId) {
@@ -385,14 +378,15 @@ var SpecialHandler = (function() {
     state.setCurrentTabId && state.setCurrentTabId(tabId);
   }
 
+  /** Remove one session; returns the tab it was on, or null if unknown. */
   function unmapSession(state, sessionId) {
-    if (!state.sessionIdToTabId || !state.sessionIdToTabId.has(sessionId)) {
-      return Promise.resolve(null);
+    if (!sessionId || !state.sessionIdToTabId || !state.sessionIdToTabId.has(sessionId)) {
+      return null;
     }
     var tabId = state.sessionIdToTabId.get(sessionId);
     state.sessionIdToTabId.delete(sessionId);
-    state.sessionIdToTargetId.delete(sessionId);
-    return Promise.resolve(tabId);
+    if (state.sessionIdToTargetId) state.sessionIdToTargetId.delete(sessionId);
+    return tabId;
   }
 
   function resolveTabId(targetId) {
@@ -449,7 +443,6 @@ var SpecialHandler = (function() {
     targetGetWindowBounds: targetGetWindowBounds,
     targetSetWindowBounds: targetSetWindowBounds,
     targetSetAutoAttach: targetSetAutoAttach,
-    addTabToAutomationGroup: addTabToAutomationGroup,
-    getOrCreateGroup: getOrCreateGroup
+    addTabToAutomationGroup: addTabToAutomationGroup
   };
 })();

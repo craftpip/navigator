@@ -4,7 +4,6 @@ import {
   isPostProcessorConfigured,
   getPostProcessorKind,
   runPostProcessor,
-  getInFlightCount,
   _resetConcurrencyForTests,
 } from "../src/post-processor.js";
 
@@ -97,15 +96,16 @@ describe("runPostProcessor — chat kind", () => {
     });
   });
 
-  it("truncates long html by maxInputChars (tail cut)", async () => {
+  it("truncates long html by maxInputChars, keeping the head (plan 83 §10)", async () => {
     const fetchMock = vi.fn(async () => okJson({ choices: [{ message: { content: "ok" } }] }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const bigHtml = "a".repeat(100000);
+    const bigHtml = `<h1>Title</h1>${"a".repeat(100000)}<footer>FOOTER</footer>`;
     await runPostProcessor({ html: bigHtml, model: "reader_lm", config: makeConfig() });
     const sent = JSON.parse(fetchMock.mock.calls[0][1].body).messages[0].content;
     expect(sent.length).toBeLessThanOrEqual(60000);
-    expect(sent.endsWith("a")).toBe(true);
+    expect(sent.startsWith("<h1>Title</h1>")).toBe(true);
+    expect(sent).not.toContain("FOOTER");
   });
 
   it("throws on non-ok response", async () => {

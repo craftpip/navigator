@@ -7,9 +7,11 @@ import {
   RELAY_CLOSE_TIMEOUT_MS,
 } from "./browser.js";
 import { resolveRefIdToUrl } from "./ref-memory.js";
-import { assertAllowedUrl, assertAllowedCdpParams } from "./url-policy.js";
+import { assertAllowedUrl, assertAllowedCdpCommand, assertTabScopedCdpCommand } from "./url-policy.js";
+import { PageCapture } from "./page-capture.js";
+import { parseViewportArg, ViewportOverride } from "./viewport.js";
 import { clearTab, touchTab } from "./tab-timers.js";
-import { relayServer } from "./relay-server.js";
+import { relayServer, RELAY_COMMAND_TIMEOUT_MS } from "./relay-server.js";
 import { parseCropArgs, expandAndClampRect, isValidCropRect, resolveCropRectInPage } from "./crop.js";
 
 const MAX_TARGETS = 20;
@@ -31,7 +33,8 @@ const CLOSE_REASONS = {
   inactivity: `was closed due to inactivity (no interaction for ${INACTIVITY_TIMEOUT_MS / 60000} minutes)`,
   evicted: "was closed to make room for a new lightpanda target (lightpanda holds one tab at a time)",
   "backend-removed": "was closed because its browser was removed or reconfigured",
-  "page-closed": "was closed by the browser (the tab or its debugger session went away)"
+  "page-closed": "was closed by the browser (the tab or its debugger session went away)",
+  "connection-lost": "was lost: the connection to its browser dropped and the tab was not there when it came back"
 };
 
 /**
@@ -40,9 +43,21 @@ const CLOSE_REASONS = {
  * acquire waits for the previous holder; a waiter whose call already timed out
  * (signal aborted) gives up without ever running, and a holder's slot is freed
  * when its call times out, so one hung operation cannot wedge the target.
+ *
+ * Each acquire chains a `tail` onto the previous one: the tail settles only
+ * after every earlier holder released AND this caller released. An aborted
+ * waiter releases its own slot early, but its tail still waits for the
+ * holders before it, so the next acquirer queues behind them too. The map
+ * entry is removed only when the newest tail has actually settled — i.e. the
+ * target is truly idle — never merely because the newest waiter gave up.
  */
-class TargetLocks {
+export class TargetLocks {
   #tails = new Map();
+
+  /** True while some holder or waiter is queued on `targetId` (tests/diagnostics). */
+  isBusy(targetId) {
+    return this.#tails.has(targetId);
+  }
 
   async acquire(targetId, signal = null) {
     const prev = this.#tails.get(targetId) || Promise.resolve();
@@ -50,13 +65,15 @@ class TargetLocks {
     const slot = new Promise((resolve) => { releaseSlot = resolve; });
     const tail = prev.then(() => slot);
     this.#tails.set(targetId, tail);
+    tail.then(() => {
+      if (this.#tails.get(targetId) === tail) this.#tails.delete(targetId);
+    });
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       signal?.removeEventListener?.("abort", release);
       releaseSlot();
-      if (this.#tails.get(targetId) === tail) this.#tails.delete(targetId);
     };
     if (signal?.aborted) { release(); throw abortReason(signal); }
     signal?.addEventListener?.("abort", release, { once: true });
@@ -152,6 +169,36 @@ class TargetRegistry {
 }
 
 const registry = new TargetRegistry();
+
+/**
+ * A targetId no browser knows: nothing live, nothing tombstoned, and every
+ * searched browser answered "no such target". Only this error means the id is
+ * free to bind to a new tab (Page.navigate's create-on-miss).
+ */
+export class TargetNotFoundError extends Error {
+  constructor(targetId, message) {
+    super(message);
+    this.name = "TargetNotFoundError";
+    this.code = "TARGET_NOT_FOUND";
+    this.targetId = targetId;
+  }
+}
+
+/**
+ * The target may exist (a real tab in a user's browser) but adopting it
+ * failed — connect error, attach timeout, page did not materialize. The id
+ * must never be re-bound to a new tab on this error.
+ */
+export class TargetAdoptionError extends Error {
+  constructor(targetId, backend, cause) {
+    super(`Could not attach to targetId ${targetId}${backend ? ` on "${backend}"` : ""}: ${cause}. The tab may still exist — retry, or run Target.getTargets to check it.`);
+    this.name = "TargetAdoptionError";
+    this.code = "TARGET_ADOPTION_FAILED";
+    this.targetId = targetId;
+    this.backend = backend || null;
+    this.retrySafe = true;
+  }
+}
 
 function closedTargetError(targetId, entry) {
   const why = CLOSE_REASONS[entry?.reason] || "was closed";
@@ -267,8 +314,17 @@ function withDeadline(promise, timeoutMs, makeError) {
  */
 function stepTimeoutMs(state, manager) {
   const outer = opTimeoutMsForOwnership(state?.ownership || "agent", manager.config);
-  return Math.max(1000, outer - Math.min(5000, Math.floor(outer * 0.1)));
+  const step = Math.max(1000, outer - Math.min(5000, Math.floor(outer * 0.1)));
+  // The relay answers any command the extension leaves unanswered with its
+  // own generic "timed out on the browser" error after RELAY_COMMAND_TIMEOUT_MS.
+  // Our step deadline must fire first, so the step is named in the error and
+  // its cancellation (stop the load, terminate the script) runs (plan 88:
+  // with 3× user budgets the step was 70 s and the relay's 60 s won).
+  if (backendKind(manager, state?.backend) === "relay") return Math.min(step, RELAY_COMMAND_TIMEOUT_MS - RELAY_STEP_MARGIN_MS);
+  return step;
 }
+
+const RELAY_STEP_MARGIN_MS = 2000;
 
 function domainOf(method) {
   const m = String(method || "").split(".");
@@ -417,17 +473,10 @@ function assertString(value, field) {
   }
 }
 
+/** Target.createTarget's viewport: width and height both required, same caps as the page tools. */
 function parseViewport(value) {
   if (value === undefined) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Invalid input: viewport must be an object with positive width and height");
-  }
-  const width = Math.floor(Number(value.width));
-  const height = Math.floor(Number(value.height));
-  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
-    throw new Error("Invalid input: viewport.width and viewport.height must be positive numbers");
-  }
-  return { width, height };
+  return parseViewportArg(value, false);
 }
 
 function assertEnabled(manager) {
@@ -467,6 +516,11 @@ export async function getTargetState(targetId, access = {}) {
   const tid = String(targetId || "").trim();
   if (!tid) throw new Error(`targetId is required`);
   const allowed = access?.allowedMcpBrowsers instanceof Set ? access.allowedMcpBrowsers : null;
+  const bound = registry.get(tid);
+  if (bound && connectionLost(bound)) {
+    assertBackendAllowed(bound.backend, allowed);
+    return rebindAfterReconnect(bound, allowed);
+  }
   const existing = registry.live(tid);
   if (existing) {
     assertBackendAllowed(existing.backend, allowed);
@@ -481,26 +535,89 @@ export async function getTargetState(targetId, access = {}) {
   // Only browsers this key may use are searched, so a denied key never even
   // attaches the debugger to a tab it cannot drive.
   const manager = await getBrowserManager();
-  let lastAttachError = "";
+  let adopted;
   try {
-    const adopted = await manager.attachToExistingTarget(tid, { allowedBackends: allowed });
-    if (adopted && adopted.page && !adopted.page.isClosed()) {
-      assertBackendAllowed(adopted.backend, allowed);
-      const state = registerAdoptedTarget(manager, adopted.page, adopted.backend, tid);
-      registry.touch(state);
-      return state;
-    }
-    if (adopted && adopted.failure) {
-      lastAttachError = `attach to "${adopted.backend}" failed: ${adopted.failure}`;
-    }
+    adopted = await manager.attachToExistingTarget(tid, { allowedBackends: allowed });
   } catch (error) {
     if (/is not permitted for this API key/.test(String(error?.message || ""))) throw error;
-    // fall through to "unknown targetId" — but preserve the root cause so the
-    // thrown message distinguishes "wrong id" from "browser/attach problem"
-    lastAttachError = error?.message || String(error || "");
+    // The search itself failed — we cannot say the id does not exist.
+    throw new TargetAdoptionError(tid, null, error?.message || String(error || "adoption failed"));
   }
-  const base = `Unknown targetId: ${targetId}. Pass a targetId from Target.getTargets (origin:"browser") to drive your open tab directly, or create one with Target.createTarget.`;
-  throw new Error(lastAttachError ? `${base} (${lastAttachError})` : base);
+  if (adopted && adopted.page && !adopted.page.isClosed()) {
+    assertBackendAllowed(adopted.backend, allowed);
+    const state = registerAdoptedTarget(manager, adopted.page, adopted.backend, tid);
+    registry.touch(state);
+    return state;
+  }
+  // A failure is "not found" only when the browser layer says so explicitly
+  // (notFound: true — every searched browser answered "no such target").
+  if (adopted && adopted.failure && adopted.notFound !== true) {
+    throw new TargetAdoptionError(tid, adopted.backend, adopted.failure);
+  }
+  throw new TargetNotFoundError(tid, `Unknown targetId: ${targetId}. Pass a targetId from Target.getTargets (origin:"browser") to drive your open tab directly, or create one with Target.createTarget.`);
+}
+
+/**
+ * True when the puppeteer connection behind a handle is gone. A relay
+ * browser's link can drop (extension reconnect, laptop sleep): navigator then
+ * opens a NEW connection, but handles made on the old one keep pointing at it,
+ * and every call on them hung or failed with "detached Frame" / "Connection
+ * closed" even though the tab was still open (plan 88 case 9).
+ */
+function connectionLost(state) {
+  try {
+    const browser = state?.page?.browser?.();
+    if (!browser) return false;
+    const connected = typeof browser.connected === "boolean" ? browser.connected : browser.isConnected?.();
+    return connected === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Re-bind a handle whose connection dropped to the same real tab on the
+ * current connection, keeping the id the caller uses (an agent-created alias
+ * or the browser's own id). The tab is found by its real browser target id;
+ * if it is gone, the handle is retired with a reason that says so.
+ */
+async function rebindAfterReconnect(state, allowed) {
+  const manager = await getBrowserManager();
+  const rid = realTargetId(state);
+  let found = null;
+  // A navigation of ours that the drop cut off is still pending in the tab,
+  // and a pending navigation blocks puppeteer from setting the page up again.
+  // Stop it over the relay's own channel (no puppeteer page needed).
+  if (rid && state.navigationInterrupted && backendKind(manager, state.backend) === "relay") {
+    await relayServer.sendCdpCommand(state.backend, { method: "Page.stopLoading", targetId: rid, timeoutMs: CANCEL_COMMAND_TIMEOUT_MS }).catch(() => {});
+    state.navigationInterrupted = false;
+  }
+  if (rid) {
+    try {
+      found = await manager.attachToExistingTarget(rid, { allowedBackends: allowed });
+    } catch (error) {
+      throw new TargetAdoptionError(state.targetId, state.backend, `its browser reconnected and re-attaching failed: ${error?.message || error}`);
+    }
+  }
+  if (!found?.page || found.page.isClosed()) {
+    console.error(`⚠️  devtools target ${state.targetId}: re-attach of tab ${rid} on ${state.backend} after a reconnect found nothing (${found?.failure || "no page"})`);
+    registry.retire(state.targetId, "connection-lost", { closePage: false });
+    throw closedTargetError(state.targetId, { reason: "connection-lost" });
+  }
+  state.page = found.page;
+  state._pageSession = null;
+  state._browserSession = null;
+  state.navigationPending = false;
+  installPageObservers(state);
+  registry.touch(state);
+  void refreshTitle(state);
+  console.error(`🔁  devtools target ${state.targetId} re-bound to tab ${rid} on a new ${state.backend} connection`);
+  return state;
+}
+
+/** True when `error` says the target does not exist anywhere (safe to create it). */
+export function isTargetNotFound(error) {
+  return error instanceof TargetNotFoundError || error?.code === "TARGET_NOT_FOUND";
 }
 
 /**
@@ -533,7 +650,7 @@ function registerAdoptedTarget(manager, page, backend, targetId) {
   return state;
 }
 
-const STALE_ERROR_RE = /Tab not attached|Cannot find context|Execution context was destroyed|Inspected target navigated or closed|Target closed|Session closed/i;
+const STALE_ERROR_RE = /Tab not attached|Cannot find context|Execution context was destroyed|Inspected target navigated or closed|Target closed|Session closed|Session with given id not found/i;
 
 function isStaleError(err) {
   return STALE_ERROR_RE.test(String(err?.message || err || ""));
@@ -574,6 +691,19 @@ function rememberUsedBackend(targetId, backend) {
 export function getLastUsedBackend(targetId) {
   if (!targetId) return null;
   return lastUsedBackendByTarget.get(String(targetId)) || null;
+}
+
+/**
+ * Drop last-used-backend records for ids that are neither live nor
+ * tombstoned. Kept past close on purpose (a closeTarget call reads its own
+ * backend after the handle is retired) and pruned with the tombstones, so
+ * the map is bounded by live + recently closed targets.
+ */
+export function pruneLastUsedBackends() {
+  for (const targetId of [...lastUsedBackendByTarget.keys()]) {
+    if (!registry.has(targetId) && !registry.tombstone(targetId)) lastUsedBackendByTarget.delete(targetId);
+  }
+  return lastUsedBackendByTarget.size;
 }
 
 function unknownAfterDispatch(targetId, operation, cause) {
@@ -633,9 +763,12 @@ function purgeStaleHandle(targetId, err) {
 async function withStaleRetry(targetId, action, { mutating = false, operation = "devtools command", ctx = {} } = {}) {
   const tid = String(targetId || "").trim();
   if (!tid) throw new Error("targetId is required");
+  if (mutating) enterStep(ctx, "waiting for an earlier command on this tab to finish");
   const release = mutating ? await registry.locks.acquire(tid, ctx.signal) : null;
+  let busyState = null;
   try {
     let state;
+    enterStep(ctx, "attaching to the tab");
     try {
       state = await getTargetState(tid, ctx);
     } catch (err) {
@@ -651,10 +784,27 @@ async function withStaleRetry(targetId, action, { mutating = false, operation = 
       }
     }
     rememberUsedBackend(tid, state.backend);
+    enterStep(ctx, "running the command in the tab");
+    // Visible as `busy` in Target.getTargets until the action really ends —
+    // which may be after the call itself timed out. A set, not one slot: an
+    // unlocked read running beside a write must not hide or clear it (plan 90 B2).
+    if (ctx.progress) {
+      busyState = state;
+      inFlightCalls(state).add(ctx.progress);
+    }
     try {
       return await action(state);
     } catch (err) {
       if (!isStaleError(err) || registry.tombstone(tid)) throw err;
+      // The tab itself is gone (closed by the user mid-call): say that, not
+      // "navigated" or "session lost" (plan 88 B4).
+      if (isNavigationContextError(err) || isStaleError(err)) {
+        const manager = await getBrowserManager();
+        if (targetIsGone(state, manager)) {
+          purgeStaleHandle(tid, err);
+          throw targetClosedDuringError(state, operation);
+        }
+      }
       purgeStaleHandle(tid, err);
       // The command was dispatched. A write may already have landed — report
       // the outcome instead of silently double-dispatching it.
@@ -669,6 +819,7 @@ async function withStaleRetry(targetId, action, { mutating = false, operation = 
       return await action(state);
     }
   } finally {
+    if (busyState && ctx.progress) inFlightCalls(busyState).delete(ctx.progress);
     release?.();
   }
 }
@@ -704,13 +855,23 @@ const DEVTOOLS_TIMEOUT_CODE = "DEVTOOLS_OPERATION_TIMEOUT";
 // bounds the text the model pays context for.
 const MAX_GETTARGETS_RENDERED = 50;
 
+/**
+ * A devtools call or one of its steps ran out of time. The message names the
+ * step that hung (`step`, e.g. "waiting for the page to load") and how long it
+ * had been waiting on that step, so a stuck tab can be told apart from a slow
+ * page or a dead extension link (plan 88 B5). `detail` replaces the default
+ * outcome sentence when the caller knows more (e.g. it stopped the step).
+ */
 export class DevtoolsOperationTimeoutError extends Error {
-  constructor({ operation, targetId, backend, timeoutMs, retrySafe }) {
-    const detail = retrySafe
+  constructor({ operation, targetId, backend, timeoutMs, retrySafe, step = null, stepWaitedMs = null, detail = null }) {
+    const outcome = detail || (retrySafe
       ? `The command may still be in flight, but this operation is read-only — re-running it is safe.`
-      : `The write may already have been applied — outcome unknown. Verify the page/target state first (e.g. DOM.getDocument or Runtime.evaluate) before considering a retry; a blind retry can double-dispatch the write.`;
+      : `The write may already have been applied — outcome unknown. Verify the page/target state first (e.g. DOM.getDocument or Runtime.evaluate) before considering a retry; a blind retry can double-dispatch the write.`);
+    const where = step
+      ? ` while ${step}${Number.isFinite(stepWaitedMs) && stepWaitedMs !== timeoutMs ? ` (this step waited ${stepWaitedMs}ms)` : ""}`
+      : "";
     super(
-      `${operation} timed out after ${timeoutMs}ms (target ${targetId || "unknown"}, backend ${backend || "unknown"}). ${detail}`
+      `${operation} timed out after ${timeoutMs}ms${where} (target ${targetId || "unknown"}, backend ${backend || "unknown"}). ${outcome}`
     );
     this.name = "DevtoolsOperationTimeoutError";
     this.code = DEVTOOLS_TIMEOUT_CODE;
@@ -719,19 +880,303 @@ export class DevtoolsOperationTimeoutError extends Error {
     this.backend = backend || null;
     this.timeoutMs = timeoutMs;
     this.stage = "operation";
+    this.step = step;
     this.retrySafe = retrySafe === true;
   }
+}
+
+/**
+ * What a devtools call is doing right now, for its timeout message and for the
+ * target's `busy` status in Target.getTargets. Each call owns one tracker (in
+ * its ctx); `withStaleRetry` and the handlers advance it step by step.
+ */
+/** Internal marker: the evaluate step itself ran out of time (not the call). */
+class EvaluationStepTimeout extends Error {
+  /**
+   * @param {{ stopped?: boolean, unsettled?: boolean }} [opts]
+   *   stopped: the browser already ended a running script (V8 timeout);
+   *   unsettled: no script is running — only the returned promise never settled.
+   */
+  constructor({ stopped = false, unsettled = false } = {}) {
+    super("evaluation step timed out");
+    this.name = "EvaluationStepTimeout";
+    this.stopped = stopped;
+    this.unsettled = unsettled;
+  }
+}
+
+class CallProgress {
+  /**
+   * @param {string} operation
+   * @param {number} [budgetMs] the whole call's budget; steps size their own
+   *   deadline from what is left of it (see stepBudgetMs).
+   */
+  constructor(operation, budgetMs = 0) {
+    this.operation = operation;
+    this.startedAt = Date.now();
+    this.deadlineAt = budgetMs ? this.startedAt + budgetMs : 0;
+    this.step = "starting";
+    this.stepSince = this.startedAt;
+    this.cancel = null;
+  }
+
+  /**
+   * Enter `step`. `cancel` = `{ run, detail }` says how to stop the step's
+   * in-page work if the whole call times out while it runs (the call's
+   * timeout cannot interrupt the step itself), and what to tell the caller.
+   */
+  enter(step, cancel = null) {
+    this.step = step;
+    this.stepSince = Date.now();
+    this.cancel = cancel;
+  }
+
+  remainingMs(now = Date.now()) {
+    return this.deadlineAt ? this.deadlineAt - now : Infinity;
+  }
+
+  stepWaitedMs(now = Date.now()) {
+    return now - this.stepSince;
+  }
+
+  /** The `busy` row for Target.getTargets. */
+  toBusy() {
+    return {
+      operation: this.operation,
+      step: this.step,
+      since: new Date(this.startedAt).toISOString(),
+      stepSince: new Date(this.stepSince).toISOString()
+    };
+  }
+}
+
+function enterStep(ctx, step, cancel = null) {
+  ctx?.progress?.enter(step, cancel);
+}
+
+// Time kept back from a step's deadline so its own cancellation (stop the
+// load, terminate the script, absorb the terminate flag) still fits inside
+// the call's budget.
+const CANCEL_RESERVE_MS = 3500;
+const MIN_STEP_MS = 500;
+
+/**
+ * Deadline for a cancellable step: the usual step budget, but never more than
+ * what is left of the call minus the cancel reserve. A call that waited in the
+ * tab's queue must not start a step that outlives the call (plan 88: the
+ * second of two quick navigates got the lock with 2.5 s left, ran its load
+ * wait for 22.5 s in the background, and the next call waited for it).
+ */
+function stepBudgetMs(state, manager, ctx) {
+  const base = stepTimeoutMs(state, manager);
+  const remaining = ctx?.progress ? ctx.progress.remainingMs() - CANCEL_RESERVE_MS : Infinity;
+  return Math.max(MIN_STEP_MS, Math.min(base, remaining));
 }
 
 async function devtoolsOperationTimeoutMs(targetId = "") {
   const manager = await getBrowserManager();
   // Ownership-aware: a CDP round-trip to a relay browser crosses two network
   // hops plus the extension message bus, so a headless-sized budget cuts the
-  // call off while it is still progressing (plan 51). Unknown targets fall
-  // back to the headless baseline via opTimeoutMs().
-  const state = targetId ? registry.get(String(targetId)) : null;
+  // call off while it is still progressing (plan 51). A user tab that is not
+  // adopted yet (first call on an id from Target.getTargets, or a handle that
+  // was dropped) is still a user tab: the relay's tab list says so (plan 88
+  // B5 — those calls used to get the 1× headless budget). Anything else falls
+  // back to the headless baseline.
+  const tid = String(targetId || "");
+  const state = tid ? registry.get(tid) : null;
   if (state?.ownership) return opTimeoutMsForOwnership(state.ownership, manager.config);
+  if (tid && relayServer.findTab(tid)) return opTimeoutMsForOwnership("user", manager.config);
   return Math.max(1000, Number(manager.config.browserOpTimeoutMs) || 60000);
+}
+
+/**
+ * Best-effort, bounded CDP command on a target's page, for cancelling a step
+ * that ran out of time. Never throws; returns true when the browser accepted it.
+ */
+async function sendCancelCommand(state, method, params = {}) {
+  try {
+    await sendWindowCommand(state, method, params, { realTargetId: realTargetId(state), timeoutMs: CANCEL_COMMAND_TIMEOUT_MS });
+    return true;
+  } catch (error) {
+    console.error(`⚠️  ${method} on ${state.backend} ${state.targetId} failed: ${error?.message || error}`);
+    return false;
+  }
+}
+
+const CANCEL_COMMAND_TIMEOUT_MS = 1500;
+
+/**
+ * Stop a script that outlived its step (a busy loop, or a promise that never
+ * settles). Without this the page keeps running it, and every later call on
+ * the tab waits behind it (plan 88 B2). `Runtime.terminateExecution` stops the
+ * current OR NEXT script, so a no-op evaluate follows to absorb the flag when
+ * nothing was running — otherwise it would kill the caller's next expression.
+ */
+async function stopRunningScript(state) {
+  // A navigation navigator started and that is still pending blocks page
+  // evaluation too (the absorb below would hang on it): stop it first.
+  if (state.navigationPending) await stopPendingNavigation(state);
+  const stopped = await sendCancelCommand(state, "Runtime.terminateExecution");
+  if (!stopped) return false;
+  await withDeadline(state.page.evaluate("0"), CANCEL_COMMAND_TIMEOUT_MS, () => new Error("absorb timed out")).catch(() => {});
+  return true;
+}
+
+/**
+ * Stop a load navigator started that is still pending. While a navigation is
+ * provisional (request sent, no response yet) puppeteer evaluation on the tab
+ * waits for it, so a hung server made every later call time out (plan 88 case
+ * 2). Best-effort; returns true when the browser accepted Page.stopLoading.
+ */
+async function stopPendingNavigation(state) {
+  const stopped = await sendCancelCommand(state, "Page.stopLoading");
+  if (stopped) state.navigationPending = false;
+  return stopped;
+}
+
+/**
+ * Run a puppeteer navigation, marking the target as having a pending load
+ * until it settles (stopRunningScript and the timeout paths read the flag).
+ */
+async function trackNavigation(state, promise) {
+  state.navigationPending = true;
+  try {
+    return await promise;
+  } catch (error) {
+    // The link to the browser dropped mid-navigation: the load may still be
+    // pending in the tab. Remember it, so a re-bind stops it first.
+    if (connectionLost(state) || /browser disconnected|Connection closed|Target closed/i.test(String(error?.message || ""))) {
+      state.navigationInterrupted = true;
+    }
+    throw error;
+  } finally {
+    state.navigationPending = false;
+  }
+}
+
+// The relay's own reply deadline for a command the extension never answered.
+const RELAY_BROWSER_TIMEOUT_RE = /timed out on the browser \(no reply within/i;
+
+function isNavigationTimeout(error) {
+  const message = String(error?.message || "");
+  return error?.name === "TimeoutError" || /Navigation timeout of \d+ ?ms exceeded/i.test(message) || RELAY_BROWSER_TIMEOUT_RE.test(message);
+}
+
+/**
+ * A real browser (relay) does not paint a tab that is not showing in its
+ * window, so a capture of a background tab never returns: it waited out the
+ * whole step and then timed out (plan 88 case 8). Answer at once instead. We
+ * do not bring the tab forward ourselves — on a user browser that changes
+ * what is on the user's screen; the caller decides with Target.activateTarget.
+ */
+/**
+ * True when `state` is a background tab of a user's real (relay) browser.
+ * Such a tab is neither painted nor, often, run: Chrome freezes background
+ * tabs, so their timers, fetches and promise callbacks wait until the tab is
+ * brought to the front (seen on the relay test browser: a 300 ms setTimeout
+ * never fired while hidden and fired in 300 ms once activated). Synchronous
+ * script still runs, which is what this check uses. Best-effort: false when
+ * the check itself fails.
+ */
+async function relayTabIsHidden(state, manager) {
+  if (backendKind(manager, state.backend) !== "relay") return false;
+  const visibility = await withDeadline(state.page.evaluate(() => document.visibilityState), CANCEL_COMMAND_TIMEOUT_MS, () => new Error("visibility check timed out"))
+    .catch(() => null);
+  return visibility === "hidden";
+}
+
+async function assertCapturable(state, manager) {
+  if (!await relayTabIsHidden(state, manager)) return;
+  const err = new Error(
+    `Target ${state.targetId} is a background tab in ${state.backend} (the user's real browser), which does not paint background tabs, so it cannot be captured. ` +
+    `Run Target.activateTarget on it first — that brings it to the front of the user's window — then take the screenshot.`
+  );
+  err.code = "TARGET_NOT_VISIBLE";
+  throw err;
+}
+
+/** True when the tab behind `state` no longer exists (closed by the user or the browser). */
+function targetIsGone(state, manager) {
+  if (!state?.page || state.page.isClosed()) return true;
+  if (backendKind(manager, state.backend) !== "relay") return false;
+  if (!relayServer.isConnected(state.backend)) return false; // offline: unknown, not gone
+  const rid = realTargetId(state);
+  return Boolean(rid) && !relayServer.findTab(rid);
+}
+
+function targetClosedDuringError(state, operation) {
+  const err = new Error(
+    `Target ${state.targetId} was closed while ${operation} ran (the tab no longer exists in ${state.backend}). ` +
+    `Its result is lost. Run Target.getTargets to see the open tabs, or Target.createTarget to open a new one.`
+  );
+  err.code = "TARGET_CLOSED";
+  return err;
+}
+
+/**
+ * Navigate with a step deadline a margin below the call's budget, so a page
+ * that never finishes loading gets its own error instead of the generic call
+ * timeout — and loading is STOPPED, so the next call on the tab does not wait
+ * for a response that may take minutes (plan 88 B2). `run(timeoutMs)` performs
+ * the puppeteer navigation (goto / reload / goBack / goForward).
+ */
+async function navigateWithDeadline(state, manager, ctx, operation, run) {
+  const timeoutMs = stepBudgetMs(state, manager, ctx);
+  const waitUntil = manager.config.navWaitUntil || "load";
+  const step = `waiting for the page to load (waitUntil: ${waitUntil})`;
+  enterStep(ctx, step, {
+    run: () => stopPendingNavigation(state),
+    detail: "Loading is being stopped (Page.stopLoading) so the tab stays usable; the page may be partly loaded — read it before acting on it."
+  });
+  try {
+    return await trackNavigation(state, run(timeoutMs));
+  } catch (error) {
+    if (!isNavigationTimeout(error)) {
+      const message = String(error?.message || error);
+      // "No history entry" is an answer, not a failed navigation.
+      if (/History entry to navigate to not found/i.test(message)) throw error;
+      if (/net::ERR_ABORTED/.test(message)) {
+        // Another navigation won the race: the user or the page navigated the
+        // tab, or a newer navigate call did. Say so, and where the tab is.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await refreshTitle(state).catch(() => {});
+        const where = (() => { try { return state.page.url(); } catch { return "unknown"; } })();
+        recordNavigation(state, "error", `replaced by another navigation (now at ${where})`);
+        const replaced = new Error(`${message} — this navigation was replaced by another one (the user or the page navigated the tab, or a newer navigate call did). The tab is usable; it is at ${where}.`);
+        replaced.code = "NAVIGATION_REPLACED";
+        throw replaced;
+      }
+      if (state.navigationInterrupted) {
+        // The link to the browser dropped mid-navigation (trackNavigation set
+        // the flag). The load may still finish or be pending in the tab; the
+        // next call on this target re-attaches and stops it first.
+        recordNavigation(state, "error", "connection to the browser dropped during the navigation");
+        const lost = new Error(
+          `${operation} on ${state.targetId} was cut off: the connection to ${state.backend} dropped while it ran (${message}). ` +
+          "Whether the page loaded is unknown. The next call on this target re-attaches to the same tab once the browser is back (a pending load is stopped first) — run Runtime.evaluate or Target.getTargets to see where it is before navigating again."
+        );
+        lost.code = "CONNECTION_LOST";
+        throw lost;
+      }
+      recordNavigation(state, "error", message);
+      throw error;
+    }
+    enterStep(ctx, "stopping the page load");
+    const stopped = await stopPendingNavigation(state);
+    await refreshTitle(state).catch(() => {});
+    const where = (() => { try { return state.page.url(); } catch { return "unknown"; } })();
+    recordNavigation(state, "error", `load wait timed out after ${timeoutMs}ms`);
+    throw new DevtoolsOperationTimeoutError({
+      operation,
+      targetId: state.targetId,
+      backend: state.backend,
+      timeoutMs,
+      step,
+      detail: stopped
+        ? `Loading was stopped (Page.stopLoading), so the tab is usable now; it is at ${where}. The page may be partly loaded — read it before acting on it.`
+        : `Stopping the load failed, so the page may still be loading; it is at ${where}.`
+    });
+  }
 }
 
 function recordConsoleMessage(state, entry) {
@@ -748,6 +1193,26 @@ function recordNetworkRequest(state, entry) {
   }
 }
 
+/** Calls currently running on a target (CallProgress objects). */
+function inFlightCalls(state) {
+  if (!state.inFlight) state.inFlight = new Set();
+  return state.inFlight;
+}
+
+/** The longest-running call on a target, for Target.getTargets — or null. */
+function longestBusy(state) {
+  let oldest = null;
+  for (const progress of inFlightCalls(state)) {
+    if (!oldest || progress.startedAt < oldest.startedAt) oldest = progress;
+  }
+  return oldest ? oldest.toBusy() : null;
+}
+
+/**
+ * A target as a tool result describes it. It carries no `busy`: a result is
+ * returned by the very call that is in flight, so busy would only ever name
+ * itself (plan 90 B2). Target.getTargets adds busy to its rows instead.
+ */
 function buildTargetSummary(state) {
   return {
     targetId: state.targetId,
@@ -773,6 +1238,7 @@ function recordNavigation(state, status, errorText) {
   state.navigation = errorText
     ? { status, error: truncate(errorText) }
     : { status };
+  state.navigatedAt = Date.now();
 }
 
 async function refreshTitle(state) {
@@ -780,6 +1246,41 @@ async function refreshTitle(state) {
     state.lastTitle = await state.page.title();
   } catch {
     state.lastTitle = state.lastTitle || "";
+  }
+}
+
+/**
+ * Title of the document a click navigated to. Right after the URL commits,
+ * page.title() can still answer from the old document (plan 90 E4: a link click
+ * reported the new URL with the old page's title), so re-read briefly until the
+ * title changes; a page whose title really is the same costs at most ~750 ms.
+ */
+async function refreshTitleAfterNavigation(state, previousTitle, budgetMs = 750) {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    await refreshTitle(state);
+    if (state.lastTitle !== previousTitle || Date.now() >= deadline) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** Clicked elements that can start a navigation, and how long to wait for one. */
+const NAVIGATING_TAGS = new Set(["a", "button", "input", "area", "summary"]);
+const CLICK_NAVIGATION_GRACE_MS = 400;
+
+/**
+ * Click (or double/triple-click) at a point as an ordered press/release
+ * sequence: move, then down/up with clickCount 1..count. The browser fires
+ * dblclick from the clickCount on the second pair. Each event is awaited before
+ * the next, so a relay browser — whose extension forwards commands as they
+ * arrive — cannot receive them out of order. (plan 90 B1: page.mouse.click()
+ * reads `count`, so passing `clickCount` sent a single click on every backend.)
+ */
+async function clickAt(page, x, y, { button = "left", count = 1 } = {}) {
+  await page.mouse.move(x, y);
+  for (let i = 1; i <= count; i++) {
+    await page.mouse.down({ button, clickCount: i });
+    await page.mouse.up({ button, clickCount: i });
   }
 }
 
@@ -799,6 +1300,7 @@ export function runInactivityTick(now = Date.now()) {
     }
   }
   registry.sweepTombstones(now);
+  pruneLastUsedBackends();
 }
 
 function startInactivityCleanup() {
@@ -1032,6 +1534,17 @@ function installPageObservers(state) {
  * @param {object} args  Target.createTarget input.
  * @param {{ allowedMcpBrowsers?: Set<string>|null }} [access]  per-key allow-list.
  */
+/** Is `targetId` one of the tabs a connected relay browser currently reports? */
+function isKnownBrowserTabId(manager, targetId) {
+  try {
+    const relays = (typeof manager?._effectiveAddOns === "function" ? manager._effectiveAddOns() : [])
+      .filter((b) => b.type === "navigator-cdp");
+    return relays.some((b) => (relayServer.getEntry(b.name)?.tabs || []).some((t) => t.targetId === targetId));
+  } catch {
+    return false;
+  }
+}
+
 async function createTarget(args = {}, access = {}) {
   const manager = await getBrowserManager();
   assertEnabled(manager);
@@ -1046,6 +1559,11 @@ async function createTarget(args = {}, access = {}) {
     : null;
   if (customTargetId && registry.live(customTargetId)) {
     throw new Error(`Target ${customTargetId} already exists. Use a different targetId or close the existing one.`);
+  }
+  if (customTargetId && isKnownBrowserTabId(manager, customTargetId)) {
+    // Binding a new agent tab under a real browser tab's id would make every
+    // later call on that id drive the wrong tab.
+    throw new Error(`Target ${customTargetId} is the id of an open tab in a user browser. Drive it directly (no createTarget needed), or pick a different targetId.`);
   }
 
   let url = typeof args.url === "string" && args.url.trim() ? args.url.trim() : "about:blank";
@@ -1067,6 +1585,9 @@ async function createTarget(args = {}, access = {}) {
   const explicitBrowser = typeof args.browser === "string" && args.browser.trim()
     ? String(args.browser).trim().toLowerCase()
     : "";
+  // The key must be allowed on the browser BEFORE anything is evicted for it:
+  // a key without lightpanda access must not close another caller's target.
+  if (explicitBrowser) assertBackendAllowed(explicitBrowser, allowedMcpBrowsers);
   if (explicitBrowser === "lightpanda") {
     // Never evict an adopted target: those are real tabs in a user's browser, and
     // releasing a devtools handle must never close one. Only agent-owned pages
@@ -1113,15 +1634,18 @@ async function createTarget(args = {}, access = {}) {
   touchTab(backend, state.targetId);
 
   if (url !== "about:blank") {
-    page.goto(url, {
+    trackNavigation(state, page.goto(url, {
       waitUntil: manager.config.navWaitUntil,
       timeout: opTimeoutMsForOwnership(state.ownership, manager.config)
-    }).then(
+    })).then(
       () => {
         refreshTitle(state);
         recordNavigation(state, "ok");
       },
       (error) => {
+        // A load that never finished stays pending in the browser and blocks
+        // every later evaluate on the tab: stop it (plan 88 case 2/8).
+        if (isNavigationTimeout(error)) void stopPendingNavigation(state);
         recordConsoleMessage(state, {
           type: "navigationerror",
           text: truncate(error?.message || String(error)),
@@ -1157,7 +1681,29 @@ async function listTargets(args = {}, access = {}) {
     if (!state.page || state.page.isClosed()) continue;
     if (!visible(state.backend)) continue;
     seen.add(state.targetId);
-    results.push({ ...buildTargetSummary(state), origin: state.adopted ? "browser" : "agent" });
+    const busy = longestBusy(state);
+    const row = { ...buildTargetSummary(state), origin: state.adopted ? "browser" : "agent", ...(busy ? { busy } : {}) };
+    // A relay tab navigator opened under its own id (Target.createTarget
+    // targetId) is the same real tab the extension lists under its browser
+    // id: list it once, under the id the caller uses (plan 88 B3). The
+    // extension's url/title are what the user's browser shows; puppeteer's
+    // view lags or freezes when the page's events are lost, so prefer them.
+    const rid = realTargetId(state);
+    if (rid && backendKind(manager, state.backend) === "relay") {
+      seen.add(rid);
+      if (rid !== state.targetId) row.realTargetId = rid;
+      const found = relayServer.findTab(rid);
+      const shown = found?.tab;
+      // The extension's list is the truth about what the browser shows, but it
+      // is pushed a moment after a change: right after our own navigation,
+      // puppeteer's view is the newer one.
+      const listAt = relayServer.getEntry(found?.name)?.tabsAt || 0;
+      if (shown && listAt >= (state.navigatedAt || 0)) {
+        if (shown.url) row.url = shown.url;
+        if (typeof shown.title === "string") row.title = shown.title;
+      }
+    }
+    results.push(row);
   }
 
   // Relay extensions push their tab list on connect and on every tab
@@ -1304,49 +1850,16 @@ export async function captureTargetScreenshot(args = {}, ctx = {}) {
   const fullPage = crop ? false : args.fullPage === undefined ? true : Boolean(args.fullPage);
   const timeoutMs = stepTimeoutMs(state, manager);
 
-  // ---- viewport handling: same style as Target.createTarget ----
-  let normalizedViewport = null;
-  if (args.viewport !== undefined && args.viewport !== null) {
-    const vp = args.viewport;
-    if (!vp || typeof vp !== "object" || Array.isArray(vp)) {
-      throw new Error("Invalid input: viewport must be an object with width and height");
-    }
-    const hasWidth = Object.prototype.hasOwnProperty.call(vp, "width");
-    const hasHeight = Object.prototype.hasOwnProperty.call(vp, "height");
-    if (!hasWidth) throw new Error("Invalid input: viewport.width is required");
-    const w = Math.floor(Number(vp.width));
-    if (!Number.isFinite(w) || w <= 0) throw new Error("Invalid input: viewport.width must be a positive number");
-    let h;
-    if (hasHeight) {
-      h = Math.floor(Number(vp.height));
-      if (!Number.isFinite(h) || h <= 0) throw new Error("Invalid input: viewport.height must be a positive number");
-    } else if (!fullPage) {
-      throw new Error("Invalid input: viewport.height is required when fullPage is false");
-    } else {
-      h = 1080;
-    }
-    normalizedViewport = { width: w, height: h };
-  }
+  // The one viewport parser (and size cap) every page tool uses (plan 90 B12).
+  const normalizedViewport = parseViewportArg(args.viewport, fullPage);
 
   const vpLog = normalizedViewport ? `${normalizedViewport.width}x${normalizedViewport.height}` : "default";
   console.error(`📸  target screenshot: targetId=${args.targetId} format=${normalizedFormat} quality=${normalizedQuality ?? "default"} fullPage=${fullPage} viewport=${vpLog} crop=${crop ? crop.form : "no"} timeout=${timeoutMs}ms`);
 
-  let prevViewport = null;
-  let didOverride = false;
+  let viewportOverride = null;
   if (normalizedViewport) {
-    try {
-      prevViewport = state.page.viewport();
-    } catch {}
-    if (!prevViewport && state.viewport) prevViewport = { ...state.viewport };
-    if (!prevViewport) prevViewport = { width: 1920, height: 1080 };
-    console.error(`📸  target viewport override: ${prevViewport.width || "?"}x${prevViewport.height || "?"} → ${normalizedViewport.width}x${normalizedViewport.height}`);
-    try {
-      await state.page.setViewport(normalizedViewport);
-      didOverride = true;
-    } catch (e) {
-      console.error(`📸  setViewport failed: ${String(e?.message || e)}`);
-      throw e;
-    }
+    console.error(`📸  target viewport override → ${normalizedViewport.width}x${normalizedViewport.height}`);
+    viewportOverride = await ViewportOverride.apply(state.page, normalizedViewport);
   }
 
   // ---- crop: resolve the element rect / region in the page and clamp to page bounds ----
@@ -1401,32 +1914,32 @@ export async function captureTargetScreenshot(args = {}, ctx = {}) {
     cropState = { rect, matched, total, cropRect, clamped };
   }
 
+  await assertCapturable(state, manager);
+
   let screenshot;
   try {
-    screenshot = await Promise.race([
-      state.page.screenshot({
-        type: normalizedFormat,
-        encoding: "base64",
-        fullPage,
-        ...(cropState ? {
-          clip: cropState.cropRect,
-          captureBeyondViewport: true
-        } : {}),
-        ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
-      }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Screenshot timed out after ${timeoutMs}ms`)), timeoutMs)
-      )
-    ]);
+    // The tab is visible here (assertCapturable refuses a user's background
+    // tab rather than pulling it forward); PageCapture primes the raster for
+    // beyond-viewport captures on a visible browser (plan 90 E2).
+    const capture = new PageCapture(state.page, { headed: targetOwnership(manager, state.backend) === "user", timeoutMs });
+    screenshot = await capture.screenshot({
+      type: normalizedFormat,
+      encoding: "base64",
+      fullPage,
+      ...(cropState ? {
+        clip: cropState.cropRect,
+        captureBeyondViewport: true
+      } : {}),
+      ...(normalizedFormat === "jpeg" && normalizedQuality ? { quality: normalizedQuality } : {})
+    });
   } catch (error) {
     console.error(`📸  target screenshot failed: targetId=${args.targetId} error=${String(error?.message || error)}`);
     if (error?.stack) console.error(`📸  stack: ${String(error.stack).slice(0, 500)}`);
     throw error;
   } finally {
-    if (didOverride && prevViewport) {
+    if (viewportOverride) {
       try {
-        await state.page.setViewport(prevViewport);
-        console.error(`📸  target viewport restored: ${prevViewport.width}x${prevViewport.height}`);
+        await viewportOverride.restore();
       } catch (e) {
         console.error(`📸  restore viewport failed: ${String(e?.message || e)}`);
       }
@@ -1484,7 +1997,11 @@ async function navigatePage(args = {}, ctx = {}) {
       try {
         await getTargetState(tid, ctx);
       } catch (error) {
-        if (!String(error?.message || "").includes("Unknown targetId")) throw error;
+        // Only a typed "does not exist anywhere" may create a new tab under
+        // this id. An adoption failure (TargetAdoptionError) means the id may
+        // be a real tab in the user's browser — re-binding it to a new tab
+        // would hijack every later call on that id.
+        if (!isTargetNotFound(error)) throw error;
         exists = false;
       }
     }
@@ -1495,10 +2012,10 @@ async function navigatePage(args = {}, ctx = {}) {
   }
   return withStaleRetry(args.targetId, async (liveState) => {
     await drainConsoleBuffer(liveState);
-    await liveState.page.goto(args.url.trim(), {
+    await navigateWithDeadline(liveState, manager, ctx, "Page.navigate", (timeout) => liveState.page.goto(args.url.trim(), {
       waitUntil: manager.config.navWaitUntil,
-      timeout: opTimeoutMsForOwnership(liveState.ownership, manager.config)
-    });
+      timeout
+    }));
     await refreshTitle(liveState);
     recordNavigation(liveState, "ok");
     return { ...buildTargetSummary(liveState), created: false };
@@ -1524,10 +2041,10 @@ async function reloadPage(args = {}, ctx = {}) {
   }
 
   try {
-    await state.page.reload({
+    await navigateWithDeadline(state, manager, ctx, "Page.reload", (timeout) => state.page.reload({
       waitUntil: manager.config.navWaitUntil,
-      timeout: opTimeoutMsForOwnership(state.ownership, manager.config)
-    });
+      timeout
+    }));
   } finally {
     if (cacheToggled) {
       try {
@@ -1549,16 +2066,13 @@ async function goHistory(args = {}, direction, ctx = {}) {
   const manager = await getBrowserManager();
   assertEnabled(manager);
   return withStaleRetry(args.targetId, async (state) => {
-  const options = {
-    waitUntil: manager.config.navWaitUntil,
-    timeout: opTimeoutMsForOwnership(state.ownership, manager.config)
-  };
   const before = state.page.url();
   let response;
   try {
-    response = direction === "forward"
-      ? await state.page.goForward(options)
-      : await state.page.goBack(options);
+    response = await navigateWithDeadline(state, manager, ctx, direction === "forward" ? "Page.goForward" : "Page.goBack", (timeout) => {
+      const options = { waitUntil: manager.config.navWaitUntil, timeout };
+      return direction === "forward" ? state.page.goForward(options) : state.page.goBack(options);
+    });
   } catch (error) {
     // Puppeteer throws before sending anything when the history has no entry
     // in that direction — the documented answer is navigated: false.
@@ -1689,18 +2203,67 @@ export function truncateLongUrl(url, max = 300) {
   return `${url.slice(0, headLen)}…<${url.length} chars>`;
 }
 
-async function evaluateRuntime(args = {}, ctx = {}) {
-  assertString(args.targetId, "targetId");
-  assertString(args.expression, "expression");
-  const manager = await getBrowserManager();
-  assertEnabled(manager);
-  // User JS is a write: it can click, store, submit or navigate. It runs once
-  // per call (never re-dispatched) and one at a time per target.
-  return withStaleRetry(args.targetId, async (state) => {
-  const timeoutMs = stepTimeoutMs(state, manager);
-  let result;
-  try {
-    result = await withDeadline(state.page.evaluate(async (expression) => {
+/**
+ * Run `fn(arg)` in the page's main world and return its (serializable) value,
+ * rejecting with EvaluationStepTimeout when it runs longer than `timeoutMs`.
+ *
+ * Every backend sends the script as one raw Runtime.evaluate carrying V8's
+ * own `timeout`, so V8 stops a synchronous run (a busy loop) at the deadline
+ * and the tab is free at once. This matters most on relay browsers, where the
+ * extension refuses Runtime.terminateExecution ("not allowed for untrusted
+ * clients", plan 88 case 6), but one path everywhere also lets every backend
+ * tell the two timeouts apart: V8 stopped the script (`stopped`), or only the
+ * returned promise never settled (`unsettled`, nothing is running). A thrown
+ * error comes back as the expression's own message, without evaluator frames.
+ */
+async function runInPage(state, manager, fn, arg, timeoutMs) {
+  const relay = backendKind(manager, state.backend) === "relay";
+  const startedAt = Date.now();
+  const resp = await withDeadline(sendWindowCommand(state, "Runtime.evaluate", {
+    expression: `(${fn.toString()})(${JSON.stringify(arg)})`,
+    awaitPromise: true,
+    returnByValue: true,
+    userGesture: true,
+    timeout: timeoutMs
+  // The relay carries its own per-command deadline; a puppeteer session gets
+  // only the one below, so an overdue reply always reads as `unsettled`.
+  }, relay ? { realTargetId: realTargetId(state), timeoutMs: timeoutMs + CANCEL_COMMAND_TIMEOUT_MS } : {}), timeoutMs + CANCEL_COMMAND_TIMEOUT_MS,
+  // V8 stops any synchronous run at `timeout`, so still waiting past it means
+  // only the returned promise has not settled: nothing is blocking the page.
+  () => new EvaluationStepTimeout({ unsettled: true })).catch((error) => {
+    // Chrome reports V8's `timeout` either as an exception ("Execution was
+    // terminated", handled below) or as a protocol "Internal error" that
+    // arrives at the deadline (bare through chrome.debugger, prefixed with
+    // "Protocol error (Runtime.evaluate): " by puppeteer). Both mean the
+    // script was stopped and the tab is free.
+    const message = String(error?.message || "");
+    if (/Execution was terminated/i.test(message) || (/(^|: )Internal error$/i.test(message.trim()) && Date.now() - startedAt >= timeoutMs * 0.9)) {
+      throw new EvaluationStepTimeout({ stopped: true });
+    }
+    throw error;
+  });
+  const details = resp?.exceptionDetails;
+  if (details) {
+    const description = String(details.exception?.description || details.exception?.value || details.text || "evaluation failed");
+    // V8's own deadline (the `timeout` above) reports as a terminated execution.
+    if (/Execution was terminated/i.test(description) || /Execution was terminated/i.test(String(details.text || ""))) {
+      throw new EvaluationStepTimeout({ stopped: true });
+    }
+    const message = description.split(/\n\s+at /)[0].replace(/^[A-Za-z]*Error: /, "");
+    const err = new Error(message);
+    err.name = "EvalError";
+    throw err;
+  }
+  return resp?.result?.value;
+}
+
+/**
+ * The in-page half of Runtime.evaluate: evaluate the caller's expression
+ * (falling back to an async wrapper for statements with `await`), await a
+ * returned promise, and serialize the value (DOM nodes described, Maps/Sets,
+ * depth/entry caps). Runs in the page, so it must stay self-contained.
+ */
+const EVALUATE_IN_PAGE = async (expression) => {
     function cleanWhitespaceInner(value) {
       return String(value || "").replace(/\s+/g, " ").trim();
     }
@@ -1874,16 +2437,63 @@ async function evaluateRuntime(args = {}, ctx = {}) {
     } catch (serializeError) {
       throw withEvalContext(serializeError, expression);
     }
-  }, args.expression), timeoutMs, () => {
-      const preview = args.expression.length > 160 ? `${args.expression.slice(0, 157)}...` : args.expression;
-      return new Error(`Runtime evaluation timed out after ${timeoutMs}ms  [evaluated: ${preview}]`);
-    });
+};
+
+async function evaluateRuntime(args = {}, ctx = {}) {
+  assertString(args.targetId, "targetId");
+  assertString(args.expression, "expression");
+  const manager = await getBrowserManager();
+  assertEnabled(manager);
+  // User JS is a write: it can click, store, submit or navigate. It runs once
+  // per call (never re-dispatched) and one at a time per target.
+  return withStaleRetry(args.targetId, async (state) => {
+  const timeoutMs = stepBudgetMs(state, manager, ctx);
+  const evalStep = "running the expression in the page";
+  enterStep(ctx, evalStep, {
+    run: () => stopRunningScript(state),
+    detail: "The expression is being stopped (Runtime.terminateExecution) so the tab stays usable; anything it did before that has already happened, and its return value is lost."
+  });
+  let result;
+  try {
+    result = await runInPage(state, manager, EVALUATE_IN_PAGE, args.expression, timeoutMs);
   } catch (error) {
+    if (error instanceof EvaluationStepTimeout || RELAY_BROWSER_TIMEOUT_RE.test(String(error?.message || ""))) {
+      // Stop the script: a busy loop or a never-settling promise would
+      // otherwise keep the tab busy for every later call (plan 88 B2).
+      const preview = args.expression.length > 160 ? `${args.expression.slice(0, 157)}...` : args.expression;
+      let outcome;
+      if (error.unsettled && connectionLost(state)) {
+        outcome = `The connection to ${state.backend} dropped while waiting, so the result is lost; the next call on this tab re-attaches to it.`;
+      } else if (error.unsettled && await relayTabIsHidden(state, manager)) {
+        outcome = `The promise it returned never settled, and ${state.targetId} is a background tab in ${state.backend} (the user's real browser): the browser freezes background tabs, so timers, fetches and other async work in it do not run. ` +
+          "Nothing is left running that blocks the tab; its return value is lost. Run Target.activateTarget on it first, then evaluate again. Synchronous expressions work without that.";
+      } else if (error.unsettled) {
+        outcome = "The promise it returned never settled, so the call stopped waiting. Nothing is left running that blocks the tab; its return value is lost.";
+      } else {
+        enterStep(ctx, "stopping the expression");
+        const stopped = error.stopped || await stopRunningScript(state);
+        outcome = stopped
+          ? "The expression was stopped at its deadline, so the tab is usable now. Anything it did before it was stopped has already happened; its return value is lost."
+          : "Stopping the expression failed, so it may still be running in the page and later calls on this tab may wait for it.";
+      }
+      const timeout = new DevtoolsOperationTimeoutError({
+        operation: "Runtime.evaluate",
+        targetId: state.targetId,
+        backend: state.backend,
+        timeoutMs,
+        step: evalStep,
+        detail: `${outcome}  [evaluated: ${preview}]`
+      });
+      throw timeout;
+    }
     if (!isNavigationContextError(error)) throw error;
     // The expression (or something it started) navigated the page, which
     // destroyed the context it ran in. Its effects up to that point stand and
     // its return value is gone. Report where the page went; never re-run it.
+    // "Inspected target navigated or closed" also covers a closed tab — say
+    // so instead of reporting a navigation to the stale URL (plan 88 B4).
     await new Promise((resolve) => setTimeout(resolve, 500));
+    if (targetIsGone(state, manager)) throw targetClosedDuringError(state, "Runtime.evaluate");
     await refreshTitle(state).catch(() => {});
     return {
       targetId: state.targetId,
@@ -2032,6 +2642,10 @@ async function getDocument(args = {}, ctx = {}) {
       "input",
       "textarea",
       "select",
+      // Rich-text editors are fields too: Input.insertText types into them
+      // (plan 90 E5 — they were missing from the snapshot).
+      "[contenteditable]:not([contenteditable='false'])",
+      "[role='textbox']",
       "[role='button']",
       "[role='link']",
       "[data-testid]"
@@ -2671,6 +3285,9 @@ async function dispatchMouseEvent(args = {}, ctx = {}) {
   // across the click, downgrade that specific failure to a success result, and
   // tell the caller where the page went so the LLM stays in the loop.
   const beforeUrl = state.page.url();
+  // The live title, not state.lastTitle (which may be empty or stale): the
+  // baseline a navigation's new title is told apart from.
+  const beforeTitle = await state.page.title().catch(() => state.lastTitle);
   let mainFrameNavigated = false;
   const onFrameNavigated = (frame) => {
     if (frame === state.page.mainFrame()) mainFrameNavigated = true;
@@ -2678,14 +3295,14 @@ async function dispatchMouseEvent(args = {}, ctx = {}) {
   state.page.on("framenavigated", onFrameNavigated);
 
   try {
-    await withTimeout(() => state.page.mouse.click(point.x, point.y, { button, clickCount }), "Mouse click");
+    await withTimeout(() => clickAt(state.page, point.x, point.y, { button, count: clickCount }), "Mouse click");
   } catch (error) {
     if (!isNavigationError(error)) throw error;
     // Give the new document a beat to commit before judging navigation state.
     await settle();
     const navigated = mainFrameNavigated || state.page.url() !== beforeUrl;
     if (!navigated) throw error;
-    await refreshTitle(state).catch(() => {});
+    await refreshTitleAfterNavigation(state, beforeTitle).catch(() => {});
     return {
       targetId: state.targetId,
       clicked: true,
@@ -2701,8 +3318,18 @@ async function dispatchMouseEvent(args = {}, ctx = {}) {
     state.page.off("framenavigated", onFrameNavigated);
   }
 
-  await refreshTitle(state);
+  // A link or form control starts its navigation a beat after the mouse-up;
+  // judging at once reported navigated:false with the new URL (plan 90 E4).
+  // Wait briefly for it — only for elements that can navigate, ending early.
+  if (NAVIGATING_TAGS.has(String(point.tagName || "").toLowerCase())) {
+    const settleUntil = Date.now() + CLICK_NAVIGATION_GRACE_MS;
+    while (!mainFrameNavigated && state.page.url() === beforeUrl && Date.now() < settleUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
   const navigated = mainFrameNavigated || state.page.url() !== beforeUrl;
+  if (navigated) await refreshTitleAfterNavigation(state, beforeTitle);
+  else await refreshTitle(state);
   return {
     targetId: state.targetId,
     clicked: true,
@@ -2749,7 +3376,7 @@ async function insertText(args = {}, ctx = {}) {
         url: location.href,
         title: document.title,
         attempted: selector ? `selector=${selector}` : `xpath=${xpath}`,
-        candidates: Array.from(document.querySelectorAll("input, textarea, select, [contenteditable='true']"))
+        candidates: Array.from(document.querySelectorAll("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='textbox']"))
           .slice(0, 10)
           .map((el) => ({ tag: el.tagName.toLowerCase(), attrs: elementAttributes(el) }))
       };
@@ -2801,7 +3428,7 @@ async function insertText(args = {}, ctx = {}) {
   }
 
   await Promise.race([
-    state.page.mouse.click(point.x, point.y, { button: "left", clickCount: 1 }),
+    clickAt(state.page, point.x, point.y, { button: "left", count: 1 }),
     new Promise((_, reject) =>
       setTimeout(() => reject(new Error(`Mouse click timed out after ${timeoutMs}ms`)), timeoutMs)
     )
@@ -2983,12 +3610,15 @@ async function sendRawCommand(args = {}, ctx = {}) {
     }
     params = args.params;
   }
-  assertAllowedCdpParams(params);
+  // One raw-CDP policy for every path (url-policy.js): nested file:// URLs,
+  // host-file methods, and Target.sendMessageToTarget's inner command.
+  assertAllowedCdpCommand(args.method, params);
   const timeoutMs = clampTimeout(args.timeoutMs);
   const manager = await getBrowserManager();
   assertEnabled(manager);
   return withStaleRetry(args.targetId, async (state) => {
     const rid = realTargetId(state);
+    assertTabScopedCdpCommand(args.method, params, rid || null);
     const result = await sendWindowCommand(state, args.method, params, { realTargetId: rid || null, timeoutMs });
     return {
       targetId: args.targetId,
@@ -3004,7 +3634,7 @@ async function sendRawCommand(args = {}, ctx = {}) {
 // stepTimeoutMs(): the call budget is BROWSER_OP_TIMEOUT_MS on agent browsers
 // and RELAY_TIMEOUT_MULTIPLIER× that on user browsers, and each in-page step
 // stops slightly before the call budget so its own error surfaces.
-const STEP_LIMIT_TEXT = "Time limit: each in-page step stops a little before the call's time budget (BROWSER_OP_TIMEOUT_MS on agent browsers — 60 s unless configured — and 3× that on user browsers); a step that runs longer fails with a timeout error naming it.";
+const STEP_LIMIT_TEXT = "Time limit: each in-page step stops a little before the call's time budget (BROWSER_OP_TIMEOUT_MS on agent browsers — 60 s unless configured — and 3× that on user browsers); a step that runs longer fails with a timeout error naming it and is stopped (a script is terminated, a page load is stopped), so the next call on the tab runs at once.";
 
 export const devtoolsToolDefinitions = [
   {
@@ -3056,7 +3686,7 @@ export const devtoolsToolDefinitions = [
   },
   {
     name: "Page.navigate",
-    description: "Navigate an existing testing tab to a new URL. If the targetId does not exist or was closed, a new tab is created with that id (the response includes created: true).",
+    description: "Navigate an existing testing tab to a new URL. If the targetId does not exist or was closed, a new tab is created with that id (the response includes created: true). A failed load (e.g. net::ERR_CONNECTION_REFUSED) returns that error; a load that does not finish in time is stopped and returns a timeout error saying where the tab ended up — the tab stays usable either way.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3106,7 +3736,7 @@ export const devtoolsToolDefinitions = [
   },
   {
     name: "Runtime.evaluate",
-    description: "Evaluate a JavaScript expression in the page context and return the result serialized as JSON. Objects, arrays, Maps ({\"[Map]\": [[key, value], ...], size}) and Sets ({\"[Set]\": [...], size}) are capped at 25 entries (with a [+more] marker) and depth 4; [MaxDepth] marks the depth cut and [Circular] a reference back to an enclosing value (the same object reached twice by different paths is serialized both times). Runtime errors or rejected promises are reported with the offending expression appended in brackets for context. The expression runs exactly once and is never retried: if it navigates the page (location.reload(), a form submit, a link click), the result is { navigated: true, url, result: null } because the return value died with the old page — split such work into separate calls (act, then navigate/wait, then evaluate). Calls on the same target run one at a time. " + STEP_LIMIT_TEXT,
+    description: "Evaluate a JavaScript expression in the page context and return the result serialized as JSON. Objects, arrays, Maps ({\"[Map]\": [[key, value], ...], size}) and Sets ({\"[Set]\": [...], size}) are capped at 25 entries (with a [+more] marker) and depth 4; [MaxDepth] marks the depth cut and [Circular] a reference back to an enclosing value (the same object reached twice by different paths is serialized both times). Runtime errors or rejected promises are reported with the offending expression appended in brackets for context. The expression runs exactly once and is never retried: if it navigates the page (location.reload(), a form submit, a link click), the result is { navigated: true, url, result: null } because the return value died with the old page — split such work into separate calls (act, then navigate/wait, then evaluate). Calls on the same target run one at a time. On a user's browser a background tab is frozen: timers, fetches and other async work in it wait until Target.activateTarget brings it to the front (synchronous expressions run either way). " + STEP_LIMIT_TEXT,
     inputSchema: {
       type: "object",
       properties: {
@@ -3345,7 +3975,7 @@ export const devtoolsToolDefinitions = [
   },
   {
     name: "Target.sendCommand",
-    description: "Raw CDP command passthrough to the target's session — for methods navigator doesn't wrap as a dedicated tool (e.g. Page.getLayoutMetrics, Runtime.getProperties, Emulation.setDeviceMetricsOverride, DOM.resolveNode). Run it against ANY method the backend understands: relay (navigator-cdp browsers execute it via the extension's LOCAL/SPECIAL/CDP-handler routers) or chromium/cdp add-ons (puppeteer CDP sessions; Browser.*/Target.* run on the browser-level session, everything else on the page session). Unknown methods/domains return a readable error naming navigator's supported CDP surface. timeoutMs is enforced on every backend. Read methods (get*/query*/describe*/resolve*/search*) are retried once if the debugger session drops; every other method — including Runtime.evaluate and Runtime.callFunctionOn, which run page code — is sent exactly once and serialized with other writes on the target.",
+    description: "Raw CDP command passthrough to the target's session — for methods navigator doesn't wrap as a dedicated tool (e.g. Page.getLayoutMetrics, Runtime.getProperties, Emulation.setDeviceMetricsOverride, DOM.resolveNode). Run it against ANY method the backend understands: relay (navigator-cdp browsers execute it via the extension's LOCAL/SPECIAL/CDP-handler routers) or chromium/cdp add-ons (puppeteer CDP sessions; Browser.*/Target.* run on the browser-level session, everything else on the page session). Unknown methods/domains return a readable error naming navigator's supported CDP surface. A raw command acts on this tab only: browser-level Target.* commands that reach other targets (getTargets, attachToTarget, createTarget, setAutoAttach, sendMessageToTarget) and Browser.close/crash are refused — use the Target tools; Target.activateTarget/getTargetInfo/closeTarget work for this tab. timeoutMs is enforced on every backend. Read methods (get*/query*/describe*/resolve*/search*) are retried once if the debugger session drops; every other method — including Runtime.evaluate and Runtime.callFunctionOn, which run page code — is sent exactly once and serialized with other writes on the target.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3415,17 +4045,25 @@ export async function handleDevtoolsToolCall(name, args = {}, allowedMcpBrowsers
   const controller = new AbortController();
   const ctx = {
     allowedMcpBrowsers: allowedMcpBrowsers instanceof Set ? allowedMcpBrowsers : null,
-    signal: controller.signal
+    signal: controller.signal,
+    progress: new CallProgress(name, timeoutMs)
   };
   let timeoutId;
   const timeoutPromise = new Promise((_, reject) => {
     timeoutId = setTimeout(() => {
+      // The handler cannot be interrupted, but its current step can be
+      // stopped in the page so the tab does not stay busy after we answer.
+      const cancel = ctx.progress.cancel;
+      if (cancel) void Promise.resolve().then(cancel.run).catch(() => {});
       const error = new DevtoolsOperationTimeoutError({
         operation: name,
         targetId: args.targetId,
         backend: getLastUsedBackend(String(args.targetId || "")) || null,
         timeoutMs,
-        retrySafe
+        retrySafe,
+        step: ctx.progress.step,
+        stepWaitedMs: ctx.progress.stepWaitedMs(),
+        detail: cancel?.detail || null
       });
       controller.abort(error);
       reject(error);
@@ -3464,7 +4102,9 @@ export function formatDevtoolsToolResponse(name, payload) {
         lines.push(`   targetId: \`${t.targetId}\``);
         // Per-row state the model must see before it tries to drive the tab.
         if (t.connected === false) lines.push(`   ⚠ offline: ${t.stale || "browser is not connected — this tab cannot be driven until it reconnects"}`);
+        if (t.realTargetId) lines.push(`   real tab id: \`${t.realTargetId}\` (same tab — use either id)`);
         if (t.navigation?.status === "error") lines.push(`   ⚠ last navigation failed: ${t.navigation.error || "unknown error"}`);
+        if (t.busy) lines.push(`   ⏳ busy: ${t.busy.operation} — ${t.busy.step} since ${t.busy.stepSince} (call started ${t.busy.since})`);
       });
     }
     if (!payload.targets.length) lines.push("", "No targets. Create one with Target.createTarget.");

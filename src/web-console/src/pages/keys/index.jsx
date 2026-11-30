@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { request } from "../../lib/request.js";
-import { formatKeyDate } from "../../lib/format.js";
+import { formatKeyDate, keyAccessSummary } from "../../lib/format.js";
 import { Panel, Empty, Pill, Check, Loading, Spinner } from "../../components/ui.jsx";
 import { usePopup } from "../../components/popup.jsx";
 import { useModalDismiss } from "../../components/modal.js";
@@ -347,26 +347,26 @@ export function Keys() {
             <Loading>Loading keys…</Loading>
           ) : state.keys?.length
             ? state.keys.map((key) => (
-                <div className="api-key-row" key={key.id}>
-                  <b>{key.name}{key.system && <span style={{ marginLeft: 8, fontWeight: 400, fontSize: "10px", color: "var(--muted)" }}> (System)</span>}</b>
-                  {key.system && <small style={{ gridColumn: "1 / -1", marginTop: 2, color: "var(--muted)" }}>Used by navigator for the Web Tools page.</small>}
-                  <time dateTime={new Date(key.createdAt).toISOString()}>{formatKeyDate(key.createdAt)}</time>
-                  <code>{key.preview}</code>
-                  <small>
-                    {key.allowedTools == null ? "all tools" : `${key.allowedTools.length} tools`} \u00b7 {key.allowedBrowsers == null ? "all CDP browsers" : `${key.allowedBrowsers.length} CDP browsers`} \u00b7 {key.allowedMcpBrowsers == null ? "all MCP browsers" : `${key.allowedMcpBrowsers.length} MCP browsers`}
-                  </small>
-                  <div className="api-key-row-actions">
-                    <button className="button" onClick={() => openEdit(key)}>Edit</button>
-                    {!key.system && (
-                      <button
-                        className="button danger"
-                        disabled={revoking === key.id}
-                        onClick={() => revokeKey(key)}
-                      >
-                        {revoking === key.id ? <><Spinner small /> Revoking…</> : "Revoke"}
-                      </button>
-                    )}
+                <div className="api-key-row-wrap" key={key.id}>
+                  <div className="api-key-row">
+                    <b>{key.name}{key.system && <span className="api-key-system-badge">System</span>}</b>
+                    <time dateTime={new Date(key.createdAt).toISOString()}>{formatKeyDate(key.createdAt)}</time>
+                    <code>{key.preview}</code>
+                    <small title={keyAccessSummary(key)}>{keyAccessSummary(key)}</small>
+                    <div className="api-key-row-actions">
+                      <button className="button" onClick={() => openEdit(key)}>Edit</button>
+                      {!key.system && (
+                        <button
+                          className="button danger"
+                          disabled={revoking === key.id}
+                          onClick={() => revokeKey(key)}
+                        >
+                          {revoking === key.id ? <><Spinner small /> Revoking…</> : "Revoke"}
+                        </button>
+                      )}
+                    </div>
                   </div>
+                  {key.system && <div className="api-key-system-note">Used by navigator for the Web Tools page.</div>}
                 </div>
               ))
             : state && <Empty>No API keys created.</Empty>}

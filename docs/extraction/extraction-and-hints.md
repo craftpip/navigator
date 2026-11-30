@@ -119,7 +119,25 @@ Flows exist for pages which must be interacted with before content appears.
 }
 ```
 
-Allowed actions are `extract`, `click`, `wait`, `type`, and `navigate`. Validation limits a flow to eight steps and four clicks, prohibits directly adjacent interaction actions, requires at least one extraction and a final extraction, bounds per-step timeouts to 250-20,000 ms, and caps total time at 45 seconds. Click targets must resolve to one visible element.
+Allowed actions are `extract`, `click`, `wait`, `type`, and `navigate`. Validation limits a flow to eight steps and four clicks, prohibits directly adjacent interaction actions, requires at least one extraction and a final extraction, bounds per-step timeouts to 250-20,000 ms, and caps total time at 45 seconds. Click targets must resolve to one visible element. A `navigate` step's URL is resolved against the current page and must be an `http(s)` page that is not navigator itself — checked both when the hint is saved and when the step runs, so `file://`, `javascript:`, `data:` or `chrome:` targets are refused. A navigate URL can be built from the page the flow is on: `capture` is a regular expression applied to the current URL, and its groups fill `{{1}}`, `{{2}}`… in `url` — e.g. `{"url": "/gp/offer-listing/{{1}}", "capture": "/dp/([A-Z0-9]{10})"}` opens the offer list of whichever product the flow started on. A capture that does not match fails the step. Bot detection counts a challenge only from challenge markup (Cloudflare's challenge form or script, DataDome's captcha frame) or block wording on a short page, so an article that quotes "just a moment" is not a block.
+
+A `wait` step's `state` is one of `visible`, `attached`, `hidden`, or `detached`. `hidden` and `detached` wait for the element to go away (a spinner disappearing), not to appear.
+
+Path patterns match case-insensitively. `*` is exactly one non-empty segment, so `/*` matches `/craftpip` but not the site root `/`; `**` matches any depth.
+
+### Script Hint
+
+A script hint (or the per-call `web_fetch` `script`, or a `web_fetch_setup` managed script) is the body of an async function run against the already-navigated page. It returns `{ text, title?, url?, tables?, links?, warnings? }` or a plain string.
+
+Scripts are untrusted input, so they never run in the server's own JavaScript realm:
+
+- **Each run gets its own worker thread**, terminated at `scriptOptions.timeoutMs` (default 30 s, max 60 s). The deadline covers everything — synchronous loops, `while (true) await 0`, and slow awaits — and the server keeps serving other requests meanwhile.
+- **Inside the worker, the script sees only objects created in its own sandbox realm.** No server object is reachable, so constructor walks such as `Object.constructor("return process")()` find nothing; `require`, `import()`, `process` and the file system are unavailable.
+- **`page` is a proxy, not the Puppeteer page.** It offers a whitelist: `url()`, `title`, `content`, `goto`, `reload`, `goBack`, `goForward`, `waitForNavigation`, `waitForNetworkIdle`, `waitForSelector`, `waitForFunction`, `evaluate`, `$eval`, `$$eval`, `click`, `type`, `focus`, `hover`, `select`, `keyboard.*`, and `mouse.*`. Everything else (screenshots, cookies, frames, `page.browser()`, CDP sessions) is absent.
+- **Values cross the boundary as JSON.** Functions passed to `evaluate` / `$eval` are sent as source text and run in the page with JSON arguments. There are no element handles: `page.$` / `page.$$` reject with a pointer to `$eval`, `waitForSelector` resolves `true`/`null`, and navigations resolve `{ status, url, ok }`.
+- **Navigation obeys the URL policy.** `goto` to `file://` (or any blocked URL) is rejected before the page is touched.
+
+Starting a worker costs roughly 35 ms per run. Script results are never cached.
 
 ## Hint APIs
 

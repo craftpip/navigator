@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import vm from "node:vm";
+import { compileScriptSource } from "./script-sandbox/compile.js";
 import { JSDOM } from "jsdom";
 import { EXTRACTOR_FORMATS } from "./extractors/index.js";
+import { resolveFlowNavigateUrl } from "./url-policy.js";
 
 let loadedHints = null;
 let loadedPath = null;
@@ -28,10 +29,14 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Path globs: `*` is exactly one NON-EMPTY segment (`/*` matches `/foo`, not
+// the root `/`), `**` is any depth. Matching is case-insensitive on both
+// sides: URL pathnames are lowercased by getPathname(), and the compiled
+// pattern carries the `i` flag so an uppercase pathPattern still matches.
 function compileGlob(pattern) {
   if (pattern.endsWith("/**")) {
     const prefix = escapeRegex(pattern.slice(0, -3));
-    const regex = new RegExp(`^${prefix}(?:/.*)?$`);
+    const regex = new RegExp(`^${prefix}(?:/.*)?$`, "i");
     return (pathname) => regex.test(pathname);
   }
   const parts = pattern.split(/(\*\*|\*)/);
@@ -40,13 +45,13 @@ function compileGlob(pattern) {
     if (part === "**") {
       regexStr += ".*";
     } else if (part === "*") {
-      regexStr += "[^/]*";
+      regexStr += "[^/]+";
     } else if (part) {
       regexStr += escapeRegex(part);
     }
   }
   regexStr += "$";
-  const regex = new RegExp(regexStr);
+  const regex = new RegExp(regexStr, "i");
   return (pathname) => regex.test(pathname);
 }
 
@@ -281,10 +286,10 @@ export function validateScript(script) {
     return errors;
   }
   try {
-    // Scripts run wrapped as `(async () => { <script> })()` so `return` is legal —
-    // validate the wrapped form, not the bare body. Success means NO errors:
-    // do not return the compiled Script here (callers iterate this result).
-    new vm.Script(`(async () => { ${script} })()`, { filename: "validate" });
+    // The same compile path the sandbox runs (plan 43/83), so a script that
+    // validates is a script that runs. Success means NO errors: do not return
+    // the compiled Script here (callers iterate this result).
+    compileScriptSource(script, { filename: "validate" });
   } catch (e) {
     errors.push({ field: "script", message: `script syntax error: ${e.message}` });
   }
@@ -459,15 +464,40 @@ export const FLOW_MAX_CLICKS = 4;
 export const FLOW_TIMEOUT_MIN = 250;
 export const FLOW_TIMEOUT_MAX = 20000;
 export const FLOW_TOTAL_TIMEOUT_MAX = 45000;
-export const FLOW_STATES = ["visible", "attached", "hidden"];
+// Playwright-style element states a flow `wait` step can wait for. The
+// engine maps them onto Puppeteer (see waitForSelectorState in search.js):
+// visible/hidden → waitForSelector({visible|hidden}), attached → present in
+// the DOM, detached → absent from the DOM.
+export const FLOW_STATES = ["visible", "attached", "hidden", "detached"];
 
 const FLOW_ACTION_KEYS = {
   extract: ["action", "label", "content"],
   click: ["action", "selector", "waitForSelector", "timeoutMs", "stabilizeStrategy"],
   wait: ["action", "selector", "state", "timeoutMs", "stabilizeStrategy"],
   type: ["action", "selector", "text", "clear", "submit", "waitForSelector", "timeoutMs", "stabilizeStrategy"],
-  navigate: ["action", "url", "waitForSelector", "timeoutMs", "stabilizeStrategy"]
+  navigate: ["action", "url", "capture", "waitForSelector", "timeoutMs", "stabilizeStrategy"]
 };
+
+const NAVIGATE_PLACEHOLDER_RE = /\{\{(\d+)\}\}/g;
+const HAS_NAVIGATE_PLACEHOLDER = /\{\{\d+\}\}/; // non-global: .test() must not carry lastIndex between calls
+
+/**
+ * The URL a flow `navigate` step goes to, built from the page it runs on.
+ * `capture` is a regular expression applied to the current URL; its groups
+ * fill `{{1}}`, `{{2}}`… in `url`. Without it a flow could only navigate to a
+ * fixed URL, which is how the shipped amazon.in hint ended up sending every
+ * product to one hard-coded product's seller list (plan 90 P2). A capture that
+ * does not match fails the step instead of navigating somewhere wrong.
+ */
+export function expandFlowNavigateUrl(step, currentUrl) {
+  const template = String(step?.url ?? "");
+  if (!step?.capture) return template;
+  const match = new RegExp(step.capture).exec(String(currentUrl ?? ""));
+  if (!match) {
+    throw new Error(`flow navigate: capture /${step.capture}/ did not match the current URL ${String(currentUrl).slice(0, 200)}`);
+  }
+  return template.replace(NAVIGATE_PLACEHOLDER_RE, (_, n) => match[Number(n)] ?? "");
+}
 
 const FLOW_INTERACTION_ACTIONS = new Set(["click", "type", "navigate"]);
 
@@ -673,13 +703,27 @@ function validateFlow(flow, errors, warnings, fieldPrefix = "flow", aiModelIds) 
         validateSelectorField(step, "waitForSelector", errors, stepField);
       }
     } else if (action === "navigate") {
+      let captureOk = true;
+      if (step.capture !== undefined) {
+        try {
+          if (typeof step.capture !== "string" || !step.capture) throw new Error("must be a non-empty regular expression string");
+          new RegExp(step.capture);
+        } catch (error) {
+          captureOk = false;
+          errors.push({ field: `${stepField}.capture`, message: `invalid regular expression: ${String(error.message)}` });
+        }
+      }
       if (typeof step.url !== "string" || !step.url.trim()) {
         errors.push({ field: `${stepField}.url`, message: "required" });
-      } else {
+      } else if (HAS_NAVIGATE_PLACEHOLDER.test(step.url) && step.capture === undefined) {
+        errors.push({ field: `${stepField}.url`, message: "uses {{N}} placeholders but the step has no capture" });
+      } else if (captureOk) {
         try {
-          new URL(step.url, "https://example.com");
-        } catch {
-          errors.push({ field: `${stepField}.url`, message: "must be an absolute or relative URL" });
+          // Placeholders are filled at run time; validate the URL's shape with a stand-in.
+          const sample = step.url.replace(NAVIGATE_PLACEHOLDER_RE, "x");
+          resolveFlowNavigateUrl(sample, "https://example.com", `${stepField}.url`);
+        } catch (error) {
+          errors.push({ field: `${stepField}.url`, message: String(error.message).replace(/^Invalid [^:]+: /, "") });
         }
       }
       validateSelectorField(step, "waitForSelector", errors, stepField);
@@ -1240,15 +1284,5 @@ export async function mutateManagedHints(hintsPath, mutator) {
   return queued;
 }
 
-export function compileScriptSource(script) {
-  if (typeof script !== "string") {
-    throw new TypeError("script must be a string");
-  }
-  try {
-    return new vm.Script(`(async () => { ${script} })()`, { filename: "script" });
-  } catch (e) {
-    const err = new Error(e.message);
-    err.cause = e;
-    throw err;
-  }
-}
+// Single compile path for scripts lives in the sandbox module; re-exported for callers.
+export { compileScriptSource };

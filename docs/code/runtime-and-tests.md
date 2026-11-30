@@ -44,6 +44,25 @@ docker compose up -d
 
 The server serves generated files from `src/web-console/dist` at `/console/`. Do not edit hashed files in that directory; edit `src/web-console/src/` and rebuild. The console polls live health, stats, activity, configuration, logs, API keys, and domain hints. Its activity feed has separate cursors for searches and page operations (`since` and `sinceOps`); consumers must retain both so rows are not skipped.
 
+### How the Console Is Organized
+
+The header has the five pages first (Status, Manage, Web tools, API keys, Domain hints) and the secondary controls at the end: theme, remote desktop, and the live toggle ("LIVE 2s | Pause").
+
+- **Status** reads top to bottom from "is it working?" to detail: the overview and totals, request activity next to the browser drivers, then search engines next to live activity, capacity, and recent errors. Each search engine is one line (state, score, latency, 24 h success) with its nine scheduler factors behind **details**. Recent errors show the newest six; **Show all** opens the rest.
+- **Manage** scrolls as one page. The save bar stays at the top while scrolling and counts unsaved changes ("Save changes (2)"). Under it, a row of group links (with a count of settings per group) jumps to each group. Browsers that have paired through the extension but are not in `BROWSERS` yet are added to the draft list, and a note names them, so a save keeps them. That is why a fresh load can start with one unsaved change.
+- **Web tools** groups the tools by what they are for (Web, Browsers, Tabs, Page, Read, Act, Network, Window) in boxes that wrap at any width. The request form leaves out legacy alias parameters (a description starting "Legacy alias for"), such as `web_search`'s `query`.
+- **API keys** shows one aligned row per key. A system key's note sits under its row, outside the column grid.
+
+### Console Requests and Error Labels
+
+Every console request goes through `request()` in `src/web-console/src/lib/request.js`, which returns JSON or throws a `RequestError` with a readable message. A non-JSON body (an HTML error page or a proxy's 502) is reported as such, and a 401 (expired console login) sends the browser to `/console/login?next=…`. The status dashboard loads its five parts (`/health`, `/stats`, `/console/config`, `/console/logs`, `/stats/activity`) independently. A part that fails keeps its last good data and is named in a "Some panels could not refresh" notice; only a failing `/health` marks the console offline.
+
+The server labels every error it serves to the console: `/stats` `requests.recentErrors` and `/console/logs` entries carry `family` (Web Browsing, DevTools or System), `expected` (the caller's input mistake: a bad or missing argument, an unknown or disabled tool, an unknown id, a refused URL) and `critical` (a System error that is not an input mistake, meaning navigator itself failed). The labeller is `ToolErrorClassifier` in `src/tool-error-class.js`, built from the server's own tool lists. The console only displays the labels and keeps no tool list of its own. Previously it kept a stale copy, which put five web tools under "System" and showed input mistakes as critical.
+
+The hint test pane POSTs its candidate hint to `/extract` and re-runs, after the current test finishes, when the hint was edited while that test ran. Its kept test tab has a per-console-tab id, so two open consoles do not close each other's tab.
+
+To check the console the way a person sees it, run `testing/console/panel-walk.mjs` inside the container. It screenshots every page (desktop light and dark, phone light) and reports page errors, failed requests and sideways overflow. It closes its own browser when it finishes.
+
 ### Console Loading States
 
 Two shared components in `src/web-console/src/components/ui.jsx` cover every async state in the console, and both build on the single `.activity-spinner` ring primitive in `style.css`:

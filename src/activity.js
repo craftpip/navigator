@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getDb, initDb, isDbReady, pruneActivity } from "./db.js";
+import { redactArgs, redactSecretText } from "./secret-redaction.js";
 
 export const searchContext = new AsyncLocalStorage();
 export const mcpCallContext = new AsyncLocalStorage();
@@ -271,7 +272,14 @@ export function getPageOpDetail(id) {
   return getDb().prepare("SELECT * FROM page_ops WHERE id = ?").get(Number(id) || 0) || null;
 }
 
+// Every mcp_calls row goes through here, so this is the one place secrets are
+// stripped before they reach navigator.db (and GET /stats/activity/<key>):
+// args use the same redactArgs as logs/tool-errors.log; the response preview
+// and error text get the free-text masks (key=, Bearer, nvg_ keys).
 export function recordMcpCall({ tool, args, responsePreview, ip, apiKeyId, apiKeyName, apiKeyPreview, durationMs, ok, error, source = "mcp", searchId = null, pageOpId = null }) {
+  const safeArgs = args != null ? redactArgs(args) : null;
+  const safePreview = redactSecretText(String(responsePreview || ""));
+  const safeError = redactSecretText(String(error || ""));
   return runExclusive(() => {
     const info = getDb()
       .prepare(
@@ -280,15 +288,15 @@ export function recordMcpCall({ tool, args, responsePreview, ip, apiKeyId, apiKe
       .run(
         Date.now(),
         String(tool || "unknown"),
-        args != null ? String(JSON.stringify(args)).slice(0, 8000) : null,
-        String(responsePreview || "").slice(0, 8000) || null,
+        safeArgs != null ? String(JSON.stringify(safeArgs)).slice(0, 8000) : null,
+        safePreview.slice(0, 8000) || null,
         ip ? String(ip).slice(0, 100) : null,
         apiKeyId ? Number(apiKeyId) : null,
         apiKeyName ? String(apiKeyName).slice(0, 100) : null,
         apiKeyPreview ? String(apiKeyPreview).slice(0, 20) : null,
         Math.max(0, Math.round(durationMs) || 0),
         ok ? 1 : 0,
-        ok ? "" : String(error || "").slice(0, 500),
+        ok ? "" : safeError.slice(0, 500),
         String(source || "mcp"),
         searchId ? Number(searchId) : null,
         pageOpId ? Number(pageOpId) : null
@@ -319,7 +327,27 @@ export function recordMcpCall({ tool, args, responsePreview, ip, apiKeyId, apiKe
 }
 
 export function getMcpCallById(id) {
-  return getDb().prepare("SELECT * FROM mcp_calls WHERE id = ?").get(Number(id) || 0) || null;
+  return sanitizeMcpCallRow(getDb().prepare("SELECT * FROM mcp_calls WHERE id = ?").get(Number(id) || 0) || null);
+}
+
+// Rows written before plan 85 hold raw args; re-redact on read so the console
+// never shows them, even until the 7-day prune removes those rows.
+function sanitizeMcpCallRow(row) {
+  if (!row) return row;
+  let argsJson = row.args_json;
+  if (typeof argsJson === "string" && argsJson) {
+    try {
+      argsJson = JSON.stringify(redactArgs(JSON.parse(argsJson)));
+    } catch {
+      argsJson = redactSecretText(argsJson);
+    }
+  }
+  return {
+    ...row,
+    args_json: argsJson,
+    response_preview: typeof row.response_preview === "string" ? redactSecretText(row.response_preview) : row.response_preview,
+    error: typeof row.error === "string" ? redactSecretText(row.error) : row.error
+  };
 }
 
 function keyInfoFromCall(call) {
@@ -341,6 +369,10 @@ function findMcpCallForEntry({ ts, tool }) {
 }
 
 export function getMcpCallForActivity(key) {
+  return sanitizeMcpCallRow(lookupMcpCallForActivity(key));
+}
+
+function lookupMcpCallForActivity(key) {
   // key is s-<id> or p-<id>
   if (typeof key !== "string") return null;
   if (key.startsWith("s-")) {

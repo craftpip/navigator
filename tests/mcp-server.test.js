@@ -304,6 +304,28 @@ describe("mcp-server HTTP endpoints", () => {
     });
   });
 
+  describe("plan 90 S12: a tool that returns an error result is a failed call", () => {
+    it("a web_search whose every engine failed counts as an error in /stats", async () => {
+      const searchMod = await import("../src/search.js");
+      const before = await (await fetch(`${MCP_BASE}/stats`)).json();
+      const errBefore = before.requests?.byTool?.web_search?.err ?? 0;
+      const q = `s12-${Date.now()}`;
+      searchMod.browserSearch.mockResolvedValueOnce(makeMockSearchPayload({
+        query: q, queries: [q], results: [],
+        errors: [{ engine: "brave", kind: "bot_block", message: "blocked" }],
+      }));
+      const res = await fetch(`${MCP_BASE}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9012, method: "tools/call", params: { name: "web_search", arguments: { queries: [q] } } }),
+      });
+      const text = await res.text();
+      expect(text).toContain('"isError":true');
+      const after = await (await fetch(`${MCP_BASE}/stats`)).json();
+      expect(after.requests.byTool.web_search.err).toBe(errBefore + 1);
+    });
+  });
+
   describe("GET /stats/activity-trend", () => {
     it("returns 400 for an unsupported range", async () => {
       const res = await fetch(`${MCP_BASE}/stats/activity-trend?range=year`);
@@ -2106,7 +2128,9 @@ describe("mcp-server HTTP endpoints", () => {
       const refMemory = await import("../src/ref-memory.js");
 
       // Freeze the mock increment used by later assertions so the clear is the
-      // single cause of any further browserSearch calls.
+      // single cause of any further browserSearch calls. Start from zero: earlier
+      // tests in this file also call web_search.
+      searchMod.browserSearch.mockClear();
       const searchUrl = `https://h7.example.com/query-${Date.now()}`;
       searchMod.browserSearch.mockResolvedValueOnce(makeMockSearchPayload({
         query: searchUrl, queries: [searchUrl],
@@ -4368,6 +4392,271 @@ describe("mcp-server HTTP endpoints", () => {
       expect(searchMod.browserOpenAndExtract).toHaveBeenCalledTimes(1);
     });
   });
+  describe("plan 85 — server auth fixes (HTTP)", () => {
+    let dbApi, serverMod, manager;
+
+    beforeAll(async () => {
+      dbApi = await import("../src/db.js");
+      serverMod = await import("../src/mcp-server.js");
+      const browserMod = await import("../src/browser.js");
+      manager = await browserMod.getBrowserManager.mock.results[0].value;
+    });
+
+    async function withKeysRequired(fn) {
+      const previous = manager.config.mcpAllowUnauthenticated;
+      manager.config.mcpAllowUnauthenticated = false;
+      try {
+        await fn();
+      } finally {
+        manager.config.mcpAllowUnauthenticated = previous;
+      }
+    }
+
+    function makeKey(name, secret, allowedTools) {
+      const created = dbApi.createMcpApiKey({ name, secret, ...(allowedTools ? { allowedTools } : {}) });
+      serverMod.syncMcpApiKeys(manager);
+      return () => {
+        dbApi.revokeMcpApiKey(created.id);
+        serverMod.syncMcpApiKeys(manager);
+      };
+    }
+
+    it("fix 1: with no console password and MCP_ALLOW_UNAUTHENTICATED=0, sensitive console endpoints refuse anonymous callers", async () => {
+      await withKeysRequired(async () => {
+        for (const [pathname, init] of [
+          ["/console/mcp-client-key", {}],
+          ["/console/config", {}],
+          ["/console/api-keys", {}],
+          ["/console/api-keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "create", name: "anon" }) }],
+          ["/console/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ updates: { MCP_ALLOW_UNAUTHENTICATED: "1" } }) }],
+        ]) {
+          const res = await fetch(`${MCP_BASE}${pathname}`, init);
+          expect(res.status, `${init.method || "GET"} ${pathname}`).toBe(403);
+          const body = await res.json();
+          expect(body.ok).toBe(false);
+          expect(body.error).toMatch(/CONSOLE_PASSWORD/);
+          expect(JSON.stringify(body)).not.toMatch(/nvg_[A-Za-z0-9_-]{20,}/);
+        }
+      });
+    });
+
+    it("plan 90 S4: with devtools switched off, a web-only key is still not an admin", async () => {
+      const webOnly = ["web_search", "web_fetch", "web_page_screenshot", "web_page_screenshot_crop", "web_page_links", "web_page_ascii", "web_page_svg", "list_browsers"];
+      const revoke = makeKey("web only", "nvg_web_only_key_for_s4_test", webOnly);
+      try {
+        await withKeysRequired(async () => {
+          const res = await fetch(`${MCP_BASE}/console/mcp-client-key`, { headers: { authorization: "Bearer nvg_web_only_key_for_s4_test" } });
+          expect(res.status).toBe(403);
+        });
+      } finally {
+        revoke();
+      }
+    });
+
+    it("fix 1 follow-up: every state-changing console/ops endpoint is gated the same way", async () => {
+      const post = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
+      await withKeysRequired(async () => {
+        for (const [pathname, init] of [
+          ["/console/relay/forget", post],
+          ["/console/relay/remove", post],
+          ["/console/api/hints", post],
+          ["/console/api/cache/clear", post],
+          ["/console/vnc", post],
+          ["/engines/reset", post],
+          ["/debug/detach_all", {}],
+        ]) {
+          const res = await fetch(`${MCP_BASE}${pathname}`, init);
+          expect(res.status, `${init.method || "GET"} ${pathname}`).toBe(403);
+          expect((await res.json()).error).toMatch(/CONSOLE_PASSWORD/);
+        }
+        // Plan 90 S1: reads of operator data (hints, tabs, logs, stats) take the
+        // same admin verdict; the console page and its login flow stay reachable.
+        expect((await fetch(`${MCP_BASE}/console/api/hints`)).status).toBe(403);
+        expect((await fetch(`${MCP_BASE}/console/login`)).status).not.toBe(403);
+      });
+    });
+
+    it("fix 1: a full-access API key passes the console gate, a restricted key does not", async () => {
+      const dropAdmin = makeKey("plan85 admin", "nvg_plan85_admin_key_abcdefghijklmnop");
+      const dropNarrow = makeKey("plan85 narrow", "nvg_plan85_narrow_key_abcdefghijklmnop", ["web_search"]);
+      try {
+        await withKeysRequired(async () => {
+          const ok = await fetch(`${MCP_BASE}/console/config`, { headers: { authorization: "Bearer nvg_plan85_admin_key_abcdefghijklmnop" } });
+          expect(ok.status).toBe(200);
+          const narrow = await fetch(`${MCP_BASE}/console/mcp-client-key`, { headers: { authorization: "Bearer nvg_plan85_narrow_key_abcdefghijklmnop" } });
+          expect(narrow.status).toBe(403);
+        });
+      } finally {
+        dropAdmin();
+        dropNarrow();
+      }
+    });
+
+    it("fix 1: open mode (MCP unauthenticated allowed, no password) keeps the console usable", async () => {
+      const res = await fetch(`${MCP_BASE}/console/mcp-client-key`);
+      expect(res.status).toBe(200);
+      expect((await res.json()).key).toMatch(/^nvg_/);
+    });
+
+    it("fix 1: GET /console/config never returns secret values", async () => {
+      const previous = { exa: manager.config.exaApiKey, env: process.env.EXA_API_KEY };
+      manager.config.exaApiKey = "exa-live-secret-plan85";
+      process.env.EXA_API_KEY = "exa-live-secret-plan85";
+      try {
+        const res = await fetch(`${MCP_BASE}/console/config`);
+        expect(res.status).toBe(200);
+        const text = await res.text();
+        expect(text).not.toContain("exa-live-secret-plan85");
+        const body = JSON.parse(text);
+        expect(body.configValues.EXA_API_KEY).toBe("********");
+        expect(body.env.EXA_API_KEY).toBe("********");
+        expect(body.config.exaApiKey).toBe("********");
+        for (const key of body.config.mcpApiKeys || []) expect(key).toBe("********");
+      } finally {
+        manager.config.exaApiKey = previous.exa;
+        if (previous.env === undefined) delete process.env.EXA_API_KEY;
+        else process.env.EXA_API_KEY = previous.env;
+      }
+    });
+
+    it("fix 1: a masked secret posted back unchanged is not written to .env", async () => {
+      const env = new TempEnvFile("plan85-mask-", "EXA_API_KEY=real-value\n");
+      try {
+        const res = await fetch(`${MCP_BASE}/console/config`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ updates: { EXA_API_KEY: "********" } }),
+        });
+        expect(res.status).toBe(200);
+        expect(fs.readFileSync(env.path, "utf8")).toContain("EXA_API_KEY=real-value");
+        expect(fs.readFileSync(env.path, "utf8")).not.toContain("********");
+      } finally {
+        env.dispose();
+      }
+    });
+
+    it("fix 1: /console/mcp applies the presented key's tool restrictions", async () => {
+      const drop = makeKey("plan85 console narrow", "nvg_plan85_console_narrow_abcdefghijkl", ["web_search"]);
+      try {
+        const res = await fetch(`${MCP_BASE}/console/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer nvg_plan85_console_narrow_abcdefghijkl" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+        expect(res.status).toBe(200);
+        expect((await res.json()).result.tools.map((tool) => tool.name)).toEqual(["web_search"]);
+      } finally {
+        drop();
+      }
+    });
+
+    it("fix 10: /health redacts relay keys for anonymous callers even without a console password", async () => {
+      const health = {
+        ok: true,
+        browsers: [{ name: "maclap", type: "navigator-cdp", cdpUrl: "ws://localhost/browser/maclap?key=gw-secret-plan85" }],
+      };
+      manager.getHealth.mockResolvedValueOnce(health).mockResolvedValueOnce(health);
+      const anon = await (await fetch(`${MCP_BASE}/health`)).text();
+      expect(anon).not.toContain("gw-secret-plan85");
+      const client = await (await fetch(`${MCP_BASE}/console/mcp-client-key`)).json();
+      const authed = await (await fetch(`${MCP_BASE}/health`, { headers: { authorization: `Bearer ${client.key}` } })).text();
+      expect(authed).toContain("gw-secret-plan85");
+    });
+
+    it("fix 2: recorded MCP call args are redacted in the activity DB", async () => {
+      await mcpPost({
+        jsonrpc: "2.0", id: 85, method: "tools/call",
+        params: { name: "web_fetch", arguments: { urls: ["https://example.com"], text: "hunter2-plan85", apiKey: "k-plan85" } },
+      });
+      const row = dbApi.getDb().prepare("SELECT args_json FROM mcp_calls WHERE tool = 'web_fetch' ORDER BY id DESC LIMIT 1").get();
+      expect(row.args_json).not.toContain("hunter2-plan85");
+      expect(row.args_json).not.toContain("k-plan85");
+      expect(row.args_json).toContain("<14 chars>");
+    });
+
+    it("fix 8: invalid JSON → -32700, null body → -32600, both HTTP 400", async () => {
+      for (const [raw, code] of [["{not json", -32700], ["null", -32600], ["42", -32600]]) {
+        const res = await fetch(`${MCP_BASE}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+          body: raw,
+        });
+        expect(res.status, raw).toBe(400);
+        const body = await res.json();
+        expect(body).toMatchObject({ jsonrpc: "2.0", id: null, error: { code } });
+      }
+    });
+
+    it("fix 8: a JSON-RPC batch is answered element by element", async () => {
+      const res = await fetch(`${MCP_BASE}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify([
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "nope/nope" },
+        ]),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(Array.isArray(body)).toBe(true);
+      expect(body.map((entry) => entry.id)).toEqual([1, 2]);
+      expect(body[0].result.tools.length).toBeGreaterThan(0);
+      expect(body[1].error.code).toBe(-32601);
+    });
+
+    it("fix 9: oversized viewports are rejected with a clear error", async () => {
+      const { body } = await mcpPost({
+        jsonrpc: "2.0", id: 9, method: "tools/call",
+        params: { name: "web_page_screenshot", arguments: { urls: ["https://example.com"], fullPage: false, viewport: { width: 1e7, height: 1e7 } } },
+      });
+      expect(body.result.isError).toBe(true);
+      expect(body.result.content[0].text).toMatch(/viewport\.width must be at most 16384/);
+    });
+
+    it("fix 6: web_page_svg advertises only output modes this server can serve", async () => {
+      const previous = { prefix: manager.config.screenshotPathPrefix, link: manager.config.enableScreenshotDownloadLink };
+      const svgEnum = async () => {
+        const { body } = await mcpPost({ jsonrpc: "2.0", id: 6, method: "tools/list" });
+        return body.result.tools.find((tool) => tool.name === "web_page_svg").inputSchema.properties.output.enum;
+      };
+      try {
+        manager.config.screenshotPathPrefix = null;
+        manager.config.enableScreenshotDownloadLink = false;
+        expect(await svgEnum()).toEqual(["inline"]);
+        manager.config.screenshotPathPrefix = "/host/navigator";
+        manager.config.enableScreenshotDownloadLink = true;
+        expect(await svgEnum()).toEqual(["inline", "file", "url"]);
+      } finally {
+        manager.config.screenshotPathPrefix = previous.prefix;
+        manager.config.enableScreenshotDownloadLink = previous.link;
+      }
+    });
+
+    it("fix 7: /extract cacheHtml=1 never caches a redirected page under another requested URL", async () => {
+      const searchMod = await import("../src/search.js");
+      searchMod.browserOpenAndExtract.mockImplementation(async ({ url }) => {
+        if (url.startsWith("https://a.plan85.test")) {
+          return { text: "A body", title: "A", url: "https://final.plan85.test/", html: "<html>A</html>" };
+        }
+        throw new Error("B failed");
+      });
+      try {
+        const urls = encodeURIComponent("https://a.plan85.test/||https://b.plan85.test/");
+        await fetch(`${MCP_BASE}/extract?urls=${urls}&cacheHtml=1`);
+        searchMod.browserOpenAndExtract.mockClear();
+        await fetch(`${MCP_BASE}/extract?url=${encodeURIComponent("https://b.plan85.test/")}&cacheHtml=1`);
+        expect(searchMod.browserOpenAndExtract).toHaveBeenCalledTimes(1);
+        expect(searchMod.browserOpenAndExtract.mock.calls[0][0].cachedHtml).toBeNull();
+        searchMod.browserOpenAndExtract.mockClear();
+        await fetch(`${MCP_BASE}/extract?url=${encodeURIComponent("https://a.plan85.test/")}&cacheHtml=1`);
+        expect(searchMod.browserOpenAndExtract.mock.calls[0][0].cachedHtml).toBe("<html>A</html>");
+      } finally {
+        searchMod.browserOpenAndExtract.mockReset();
+      }
+    });
+  });
+
 });
 
 describe("logToolError", () => {

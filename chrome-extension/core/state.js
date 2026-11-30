@@ -19,6 +19,10 @@ var State = (function() {
     activeTargetId: null,
     currentTabId: null,
     cdpWindows: new Map(),
+    // CDP sessions this extension issued (Target.attachToTarget). Several
+    // sessions may point at one tab; the debugger attachment is per tab.
+    sessionIdToTabId: new Map(),
+    sessionIdToTargetId: new Map(),
     connectedAt: null
   };
 
@@ -188,6 +192,28 @@ var State = (function() {
     return _state.cdpWindows.has('window-' + windowId);
   }
 
+  function _sessionMap() {
+    if (!_state.sessionIdToTabId) _state.sessionIdToTabId = new Map();
+    if (!_state.sessionIdToTargetId) _state.sessionIdToTargetId = new Map();
+    return _state.sessionIdToTabId;
+  }
+
+  /** Tab id a session we issued is bound to, or null for an unknown/stale id. */
+  function getSessionTabId(sessionId) {
+    if (!sessionId) return null;
+    var map = _sessionMap();
+    return map.has(sessionId) ? map.get(sessionId) : null;
+  }
+
+  /** Every live session id on a tab, oldest first (derived — no reverse map to drift). */
+  function getSessionsForTab(tabId) {
+    var out = [];
+    _sessionMap().forEach(function(tid, sessionId) {
+      if (tid === tabId) out.push(sessionId);
+    });
+    return out;
+  }
+
   function setCurrentTabId(tabId) {
     _state.currentTabId = tabId;
   }
@@ -273,6 +299,8 @@ var State = (function() {
     removeCDPCreatedWindow: removeCDPCreatedWindow,
     getCDPCreatedWindows: getCDPCreatedWindows,
     isCDPCreatedWindow: isCDPCreatedWindow,
+    getSessionTabId: getSessionTabId,
+    getSessionsForTab: getSessionsForTab,
     setCurrentTabId: setCurrentTabId,
     getCurrentTabId: getCurrentTabId,
     addCDPClient: addCDPClient,

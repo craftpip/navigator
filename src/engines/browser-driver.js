@@ -12,7 +12,45 @@ const NAVIGATION_RETRY_DELAY_MS = 400;
 // Generic bot-wall wording shared by every engine's challenge page. Engines add
 // their own markers (URL shapes, wording) through `blockMarkers`.
 const GENERIC_BLOCK_TEXT =
-  /captcha|unusual traffic|verify you(?:'|’)?re (?:a )?human|verify you are (?:a )?human|are you (?:a )?human|not a robot/i;
+  /captcha|unusual traffic|verify you(?:'|’)?re (?:a )?human|verify you are (?:a )?human|are you (?:a )?human|not a robot|verifying your request/i;
+
+// Words too common to show that a result is about the query.
+const RELEVANCE_STOPWORDS = new Set([
+  "the", "and", "for", "with", "how", "what", "why", "when", "where", "who", "which", "are", "was",
+  "is", "of", "to", "in", "on", "a", "an", "or", "vs", "from", "into", "about", "does", "can", "you", "your"
+]);
+
+/**
+ * The words a relevant result should mention: query terms of 3+ characters
+ * (any length for scripts written without spaces), minus operators
+ * (`site:`, `-term`) and stopwords. Empty = no basis to judge.
+ */
+export function relevanceTerms(query) {
+  return String(query || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((word) => word && !word.startsWith("-") && !/^[a-z]+:/.test(word))
+    .flatMap((word) => word.split(/[^\p{L}\p{N}]+/u))
+    .filter((term) => term && !RELEVANCE_STOPWORDS.has(term) && (term.length >= 3 || /[^\x00-\x7f]/.test(term)));
+}
+
+// Share of results that must mention a query term. Real result pages sit
+// near 100%; decoy pages are filler with the odd accidental hit.
+const RELEVANT_SHARE = 0.4;
+
+/**
+ * True when enough results mention a query term (or there is nothing to
+ * judge): at least 40% of them, and at least one.
+ */
+export function resultsMatchQuery(results, query) {
+  const terms = relevanceTerms(query);
+  if (!terms.length || !results.length) return true;
+  const matching = results.filter((item) => {
+    const haystack = `${item.title || ""} ${item.snippet || ""} ${item.url || ""}`.toLowerCase();
+    return terms.some((term) => haystack.includes(term));
+  }).length;
+  return matching >= 1 && matching / results.length >= RELEVANT_SHARE;
+}
 
 /**
  * Base class for browser-backed search routes.
@@ -56,11 +94,29 @@ export class BrowserSearchDriver extends SearchEngineDriver {
     await this.waitForAnySelector(page, this.resultSelectors, config.browserOpTimeoutMs);
   }
 
-  async extract(page) {
+  /**
+   * Extract results from the loaded page. `request` carries the `query` and
+   * `limit` of the search; without a query the relevance guard is skipped.
+   */
+  async extract(page, request = {}) {
     if (typeof this.extractPage !== "function") {
       throw new Error(`${this.id} does not define extractPage`);
     }
-    return this.withNavigationRetry(() => this.extractViaEvaluate(page, this.extractPage));
+    const extracted = await this.withNavigationRetry(() => this.extractViaEvaluate(page, this.extractPage));
+    this.assertRelevant(extracted.results, request.query);
+    return extracted;
+  }
+
+  /**
+   * Engines sometimes answer suspected automation with a decoy page: real
+   * result markup, but results that have nothing to do with the query (Bing
+   * does this to headless browsers). A page where too few results mention
+   * any query term is treated as a block, so the route falls back instead of
+   * returning junk as a success.
+   */
+  assertRelevant(results, query) {
+    if (resultsMatchQuery(results, query)) return;
+    throw new Error(`${this.label || this.id} returned results unrelated to the query (decoy page served to suspected bot traffic)`);
   }
 
   async extractViaEvaluate(page, extractFn) {

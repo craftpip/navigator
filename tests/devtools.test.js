@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("../src/browser.js", () => ({
   getBrowserManager: vi.fn(),
@@ -540,10 +540,16 @@ describe("handleDevtoolsToolCall", () => {
       title: vi.fn().mockResolvedValue(""),
       isClosed: vi.fn().mockReturnValue(false),
       close: vi.fn().mockResolvedValue(undefined),
-      evaluate: vi.fn().mockImplementation(() => {
-        evalCount++;
-        if (evalCount === 1) throw new Error("Execution context was destroyed, most likely because of a navigation.");
-        return Promise.resolve("https://html.duckduckgo.com/html/?q=x");
+      evaluate: vi.fn().mockResolvedValue(""),
+      // Runtime.evaluate runs as one raw CDP command on the page session.
+      createCDPSession: vi.fn().mockResolvedValue({
+        detach: vi.fn(),
+        send: vi.fn(async (method) => {
+          if (method !== "Runtime.evaluate") return {};
+          evalCount++;
+          if (evalCount === 1) throw new Error("Execution context was destroyed, most likely because of a navigation.");
+          return { result: { value: "https://html.duckduckgo.com/html/?q=x" } };
+        }),
       }),
     };
     const attachToExistingTarget = vi.fn().mockResolvedValue(null);
@@ -1217,6 +1223,72 @@ describe("handleDevtoolsToolCall", () => {
     expect(requests.requests[0]).toMatchObject({ url: "https://example.com/api/items", status: 200 });
   });
 
+  /** A puppeteer-shaped mouse that records the press/release sequence. */
+  function fakeMouse({ onDown } = {}) {
+    const events = [];
+    return {
+      events,
+      move: vi.fn(async (x, y) => { events.push(["move", x, y]); }),
+      down: vi.fn(async (o = {}) => { events.push(["down", o.button, o.clickCount]); if (onDown) await onDown(o); }),
+      up: vi.fn(async (o = {}) => { events.push(["up", o.button, o.clickCount]); }),
+      click: vi.fn(async () => { throw new Error("use move/down/up — page.mouse.click() ignores clickCount"); })
+    };
+  }
+
+  it("Input.dispatchMouseEvent clickCount 2 sends two ordered press/release pairs (plan 90 B1)", async () => {
+    const mouse = fakeMouse();
+    const page = {
+      goto: vi.fn().mockResolvedValue(undefined),
+      url: vi.fn().mockReturnValue("https://example.com/"),
+      title: vi.fn().mockResolvedValue("Example"),
+      isClosed: vi.fn().mockReturnValue(false),
+      on: vi.fn(),
+      off: vi.fn(),
+      evaluate: vi.fn().mockResolvedValue({ found: true, x: 10, y: 20, tagName: "button" }),
+      close: vi.fn().mockResolvedValue(undefined),
+      mouse,
+    };
+    getBrowserManager.mockResolvedValue({
+      config: { enableDevtoolsMcp: true, devtoolsBackend: "chromium", defaultBackend: "cloakbrowser", navWaitUntil: "domcontentloaded", browserOpTimeoutMs: 60000 },
+      newPage: vi.fn().mockResolvedValue(page),
+    });
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    const created = await handleDevtoolsToolCall("Target.createTarget", {});
+    await handleDevtoolsToolCall("Input.dispatchMouseEvent", { targetId: created.targetId, selector: "#dbl", clickCount: 2 });
+    expect(mouse.events).toEqual([
+      ["move", 10, 20],
+      ["down", "left", 1], ["up", "left", 1],
+      ["down", "left", 2], ["up", "left", 2],
+    ]);    await handleDevtoolsToolCall("Target.closeTarget", { targetId: created.targetId });
+  });
+
+  it("a navigating click reports the new document's title, not the old one (plan 90 E4)", async () => {
+    let url = "http://127.0.0.1:8790/form";
+    let staleReads = 0;
+    // The navigation commits a beat after the mouse-up, as in a real browser.
+    const mouse = fakeMouse({ onDown: async () => { setTimeout(() => { url = "http://127.0.0.1:8790/page/1"; staleReads = 1; }, 120); } });
+    const page = {
+      goto: vi.fn().mockResolvedValue(undefined),
+      url: vi.fn(() => url),
+      // Right after the URL commits, the first title read still answers from the old document.
+      title: vi.fn(async () => (url.endsWith("/form") || staleReads-- > 0 ? "Fixture form" : "Page 1")),
+      isClosed: vi.fn().mockReturnValue(false),
+      on: vi.fn(),
+      off: vi.fn(),
+      evaluate: vi.fn().mockResolvedValue({ found: true, x: 5, y: 5, tagName: "a" }),
+      close: vi.fn().mockResolvedValue(undefined),
+      mouse,
+    };
+    getBrowserManager.mockResolvedValue({
+      config: { enableDevtoolsMcp: true, devtoolsBackend: "chromium", defaultBackend: "cloakbrowser", navWaitUntil: "domcontentloaded", browserOpTimeoutMs: 60000 },
+      newPage: vi.fn().mockResolvedValue(page),
+    });
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    const created = await handleDevtoolsToolCall("Target.createTarget", {});
+    const result = await handleDevtoolsToolCall("Input.dispatchMouseEvent", { targetId: created.targetId, selector: "#next" });
+    expect(result).toMatchObject({ navigated: true, url: "http://127.0.0.1:8790/page/1", title: "Page 1" });    await handleDevtoolsToolCall("Target.closeTarget", { targetId: created.targetId });
+  });
+
   it("Input.dispatchMouseEvent downgrades a context-destroyed click into a navigated result", async () => {
     let url = "https://example.com/";
     const page = {
@@ -1227,12 +1299,12 @@ describe("handleDevtoolsToolCall", () => {
       on: vi.fn(),
       off: vi.fn(),
       evaluate: vi.fn().mockResolvedValue({ found: true, x: 100, y: 50, tagName: "a" }),
-      mouse: {
-        click: vi.fn().mockImplementation(async () => {
+      mouse: fakeMouse({
+        onDown: async () => {
           url = "https://www.iana.org/help/example-domains";
           throw new Error("Execution context was destroyed, most likely because of a navigation.");
-        }),
-      },
+        },
+      }),
     };
     getBrowserManager.mockResolvedValue({
       config: {
@@ -1266,7 +1338,7 @@ describe("handleDevtoolsToolCall", () => {
       on: vi.fn(),
       off: vi.fn(),
       evaluate: vi.fn().mockResolvedValue({ found: true, x: 100, y: 50, tagName: "div" }),
-      mouse: { click: vi.fn().mockResolvedValue(undefined) },
+      mouse: fakeMouse(),
     };
     getBrowserManager.mockResolvedValue({
       config: {
@@ -1306,7 +1378,7 @@ describe("handleDevtoolsToolCall", () => {
         title: vi.fn().mockResolvedValue("Sign in"),
         isClosed: vi.fn().mockReturnValue(false),
         on: vi.fn(),
-        mouse: { click: vi.fn().mockResolvedValue(undefined) },
+        mouse: fakeMouse(),
         keyboard: { type: vi.fn().mockResolvedValue(undefined) },
         evaluate: vi
           .fn()
@@ -1352,7 +1424,7 @@ describe("handleDevtoolsToolCall", () => {
         title: vi.fn().mockResolvedValue("Sign in"),
         isClosed: vi.fn().mockReturnValue(false),
         on: vi.fn(),
-        mouse: { click: vi.fn() },
+        mouse: fakeMouse(),
         keyboard: { type: vi.fn() },
         evaluate: vi.fn().mockResolvedValue({
           found: false,
@@ -2100,7 +2172,10 @@ describe("plan 59 §9a: discovery freshness, nav visibility, attach cause, outpu
     } catch (error) {
       message = String(error?.message || error);
     }
-    expect(message).toMatch(/Unknown targetId/);
+    // Plan 84 §4: an adoption failure is NOT "unknown targetId" — the tab
+    // may exist, so it is a typed TargetAdoptionError.
+    expect(message).not.toMatch(/Unknown targetId/);
+    expect(message).toMatch(/Could not attach to targetId unknown-tab-9/);
     expect(message).toMatch(/user-browser/);
     expect(message).toMatch(/extension did not respond with a sessionId/);
   });
@@ -2122,4 +2197,576 @@ describe("plan 59 §9a: discovery freshness, nav visibility, attach cause, outpu
     expect(message).toMatch(/Unknown targetId: nope-9/);
     expect(message).not.toMatch(/attach to/);
   });
+});
+
+describe("plan 84: target locks, typed target errors, permission-first eviction, raw-command policy", () => {
+  let getBrowserManager;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    getBrowserManager = (await import("../src/browser.js")).getBrowserManager;
+    // Earlier suites leave targets in the module registry; retire them all
+    // (inactivity far in the future) so MAX_TARGETS is not hit here.
+    (await import("../src/devtools.js")).runInactivityTick(Date.now() + 3_600_000);
+  });
+
+  function simplePage() {
+    return {
+      on: vi.fn(),
+      url: vi.fn().mockReturnValue("https://example.com/"),
+      title: vi.fn().mockResolvedValue(""),
+      isClosed: vi.fn().mockReturnValue(false),
+      goto: vi.fn().mockResolvedValue(undefined),
+      reload: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      evaluateOnNewDocument: vi.fn().mockResolvedValue(undefined),
+      evaluate: vi.fn().mockResolvedValue(undefined),
+      browser: () => ({ newPage: vi.fn().mockResolvedValue({ on() {}, evaluate: vi.fn(), close: vi.fn().mockResolvedValue(undefined) }) }),
+    };
+  }
+  function managerFor(pages, extra = {}) {
+    return {
+      config: { enableDevtoolsMcp: true, devtoolsBackend: "chromium", defaultBackend: "chromium", navWaitUntil: "domcontentloaded", browserOpTimeoutMs: 60000 },
+      _effectiveAddOns: vi.fn().mockReturnValue([]),
+      newPage: vi.fn().mockImplementation(async () => pages.shift() || simplePage()),
+      ...extra,
+    };
+  }
+
+  it("§3 an aborted queued waiter does not let the next acquirer run alongside the holder", async () => {
+    const { TargetLocks } = await import("../src/devtools.js");
+    const locks = new TargetLocks();
+    const releaseA = await locks.acquire("t");
+    const ctrl = new AbortController();
+    const waitB = locks.acquire("t", ctrl.signal);
+    ctrl.abort(new Error("B timed out"));
+    await expect(waitB).rejects.toThrow(/B timed out/);
+    let cRunning = false;
+    const waitC = locks.acquire("t").then((release) => { cRunning = true; return release; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(cRunning).toBe(false); // A still holds the target
+    releaseA();
+    const releaseC = await waitC;
+    expect(cRunning).toBe(true);
+    releaseC();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(locks.isBusy("t")).toBe(false); // idle again → entry removed
+  });
+
+  it("§3 an aborted waiter at the tail still leaves the lock busy until the holder releases", async () => {
+    const { TargetLocks } = await import("../src/devtools.js");
+    const locks = new TargetLocks();
+    const releaseA = await locks.acquire("u");
+    const ctrl = new AbortController();
+    const waitB = locks.acquire("u", ctrl.signal);
+    ctrl.abort();
+    await expect(waitB).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(locks.isBusy("u")).toBe(true);
+    releaseA();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(locks.isBusy("u")).toBe(false);
+  });
+
+  it("§4 Page.navigate never creates a new tab under an id whose adoption merely failed", async () => {
+    const manager = managerFor([], {
+      attachToExistingTarget: vi.fn().mockResolvedValue({ page: null, backend: "maclap2", failure: "attach timed out after 3000ms", notFound: false }),
+    });
+    getBrowserManager.mockResolvedValue(manager);
+    const { handleDevtoolsToolCall, TargetAdoptionError } = await import("../src/devtools.js");
+    const err = await handleDevtoolsToolCall("Page.navigate", { targetId: "REALTAB1", url: "https://example.com" }).catch((e) => e);
+    expect(err).toBeInstanceOf(TargetAdoptionError);
+    expect(err.code).toBe("TARGET_ADOPTION_FAILED");
+    expect(manager.newPage).not.toHaveBeenCalled();
+  });
+
+  it("§4 Page.navigate creates the target when every browser says it does not exist", async () => {
+    const manager = managerFor([], {
+      attachToExistingTarget: vi.fn().mockResolvedValue({ page: null, backend: "maclap2", failure: "target not found", notFound: true }),
+    });
+    getBrowserManager.mockResolvedValue(manager);
+    const { handleDevtoolsToolCall, getTargetState, isTargetNotFound } = await import("../src/devtools.js");
+    const notFound = await getTargetState("fresh-id-84").catch((e) => e);
+    expect(isTargetNotFound(notFound)).toBe(true);
+    const res = await handleDevtoolsToolCall("Page.navigate", { targetId: "fresh-id-84", url: "https://example.com" });
+    expect(res.created).toBe(true);
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: "fresh-id-84" });
+  });
+
+  it("§10 a key without lightpanda access cannot evict another caller's lightpanda target", async () => {
+    const lpPage = simplePage();
+    const manager = managerFor([lpPage]);
+    getBrowserManager.mockResolvedValue(manager);
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    const owned = await handleDevtoolsToolCall("Target.createTarget", { browser: "lightpanda" });
+    await expect(
+      handleDevtoolsToolCall("Target.createTarget", { browser: "lightpanda" }, new Set(["chromium"]))
+    ).rejects.toThrow(/not permitted for this API key/);
+    expect(lpPage.close).not.toHaveBeenCalled();
+    const still = await handleDevtoolsToolCall("Target.getTargets", {});
+    expect(still.targets.some((t) => t.targetId === owned.targetId)).toBe(true);
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: owned.targetId });
+  });
+
+  it("§2 Target.sendCommand refuses host-file methods and nested file:// before dispatch", async () => {
+    const manager = managerFor([]);
+    getBrowserManager.mockResolvedValue(manager);
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    const created = await handleDevtoolsToolCall("Target.createTarget", { browser: "chromium" });
+    await expect(handleDevtoolsToolCall("Target.sendCommand", { targetId: created.targetId, method: "DOM.setFileInputFiles", params: { files: ["/app/.env"], nodeId: 1 } })).rejects.toThrow(/DOM\.setFileInputFiles is blocked/);
+    await expect(handleDevtoolsToolCall("Target.sendCommand", { targetId: created.targetId, method: "Target.sendMessageToTarget", params: { message: JSON.stringify({ id: 1, method: "Page.navigate", params: { url: "file:///etc/passwd" } }) } })).rejects.toThrow(/file:\/\/ URLs are blocked/);
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: created.targetId });
+  });
+
+  it("§11 last-used backend records are pruned once a target is neither live nor tombstoned", async () => {
+    const manager = managerFor([]);
+    getBrowserManager.mockResolvedValue(manager);
+    const { handleDevtoolsToolCall, getLastUsedBackend, pruneLastUsedBackends, releaseTargetsByBackend } = await import("../src/devtools.js");
+    const created = await handleDevtoolsToolCall("Target.createTarget", { browser: "chromium", targetId: "prune-84" });
+    await handleDevtoolsToolCall("Page.reload", { targetId: created.targetId });
+    expect(getLastUsedBackend("prune-84")).toBe("chromium");
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: "prune-84" });
+    pruneLastUsedBackends();
+    // Tombstoned (recently closed): still readable for the close call's own record.
+    expect(getLastUsedBackend("prune-84")).toBe("chromium");
+    // Tombstone expiry (far-future sweep) drops the record too.
+    const { runInactivityTick } = await import("../src/devtools.js");
+    runInactivityTick(Date.now() + 3_600_000);
+    expect(getLastUsedBackend("prune-84")).toBeNull();
+    releaseTargetsByBackend("none");
+  });
+});
+
+describe("plan 88: stuck tabs — steps that time out are stopped, closed tabs, honest getTargets", () => {
+  let getBrowserManager;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    getBrowserManager = (await import("../src/browser.js")).getBrowserManager;
+    (await import("../src/devtools.js")).runInactivityTick(Date.now() + 3_600_000);
+  });
+
+  function cdpSession() {
+    return { send: vi.fn().mockResolvedValue({}), detach: vi.fn().mockResolvedValue(undefined) };
+  }
+
+  function page({ realId = null, ...overrides } = {}) {
+    const session = cdpSession();
+    const p = {
+      on: vi.fn(),
+      url: vi.fn().mockReturnValue("https://example.com/"),
+      title: vi.fn().mockResolvedValue("Example"),
+      isClosed: vi.fn().mockReturnValue(false),
+      goto: vi.fn().mockResolvedValue(undefined),
+      reload: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      evaluateOnNewDocument: vi.fn().mockResolvedValue(undefined),
+      evaluate: vi.fn().mockResolvedValue(undefined),
+      createCDPSession: vi.fn().mockResolvedValue(session),
+      target: () => ({ _targetId: realId }),
+      browser: () => ({ target: () => ({ createCDPSession: vi.fn().mockResolvedValue(session) }) }),
+      ...overrides,
+    };
+    p.session = session;
+    return p;
+  }
+
+  function manager(p, { opMs = 2000, addOns = [] } = {}) {
+    return {
+      config: { enableDevtoolsMcp: true, devtoolsBackend: "chromium", defaultBackend: "chromium", navWaitUntil: "load", browserOpTimeoutMs: opMs },
+      _effectiveAddOns: vi.fn().mockReturnValue(addOns),
+      newPage: vi.fn().mockResolvedValue(p),
+    };
+  }
+
+  const sent = (p) => p.session.send.mock.calls.map((c) => c[0]);
+
+  /**
+   * Script the page session's Runtime.evaluate replies, in order: a value is
+   * returned as the result, a function is called with the params (to model a
+   * reply that is late, never comes, or fails). Other commands resolve {}.
+   */
+  function evalReplies(p, ...replies) {
+    p.session.send.mockImplementation(async (method, params) => {
+      if (method !== "Runtime.evaluate") return {};
+      const reply = replies.shift();
+      return typeof reply === "function" ? reply(params) : { result: { value: reply } };
+    });
+  }
+
+  it("case 6: an evaluate that outlives its step is stopped by V8 at its deadline, and the next call runs at once", async () => {
+    const p = page();
+    let v8Timeout = null;
+    evalReplies(p,
+      // A busy loop: V8's own `timeout` stops it, and Chrome answers with a
+      // protocol "Internal error" at the deadline (puppeteer prefixes it).
+      (params) => {
+        v8Timeout = params.timeout;
+        return new Promise((_, reject) => setTimeout(() => reject(new Error("Protocol error (Runtime.evaluate): Internal error")), params.timeout));
+      },
+      2);
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-spin" });
+
+    const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-spin", expression: "while(true){}" }).catch((e) => e);
+    expect(v8Timeout).toBeGreaterThan(0);
+    expect(error.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(error.message).toMatch(/while running the expression in the page/);
+    expect(error.message).toMatch(/expression was stopped at its deadline/);
+    expect(error.message).not.toMatch(/write may already/);
+
+    const started = Date.now();
+    const next = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-spin", expression: "1+1" });
+    expect(next.result).toBe(2);
+    expect(Date.now() - started).toBeLessThan(500);
+  }, 15000);
+
+  it("case 6b: a promise that never settles is reported as unsettled, not as a stopped script", async () => {
+    const p = page();
+    evalReplies(p, () => new Promise(() => {}), 2);
+    // The reply is waited for a grace period past V8's timeout, which the call
+    // budget covers once it is above the cancel reserve.
+    getBrowserManager.mockResolvedValue(manager(p, { opMs: 6000 }));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-unsettled" });
+    const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-unsettled", expression: "new Promise(() => {})" }).catch((e) => e);
+    expect(error.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(error.message).toMatch(/promise it returned never settled/);
+    expect(error.message).not.toMatch(/stopped at its deadline/);
+    expect((await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-unsettled", expression: "1+1" })).result).toBe(2);
+  }, 15000);
+
+  it("a thrown error comes back as the expression's own message, without evaluator stack frames", async () => {
+    const p = page();
+    evalReplies(p, () => ({ exceptionDetails: { text: "Uncaught", exception: { description: "Error: boom\n    at eval (eval at <anonymous> (:152:24), <anonymous>:1:7)" } } }));
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-throw" });
+    const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-throw", expression: "throw new Error('boom')" }).catch((e) => e);
+    expect(error.message).toBe("boom");
+  });
+
+  it("case 2: a navigation whose load never finishes is stopped and names the load wait", async () => {
+    const p = page();
+    p.goto.mockImplementation(async (_url, { timeout }) => {
+      const e = new Error(`Navigation timeout of ${timeout} ms exceeded`);
+      e.name = "TimeoutError";
+      throw e;
+    });
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-slow" });
+
+    const error = await handleDevtoolsToolCall("Page.navigate", { targetId: "p88-slow", url: "https://slow.example/" }).catch((e) => e);
+    expect(error.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(error.message).toMatch(/while waiting for the page to load \(waitUntil: load\)/);
+    expect(error.message).toMatch(/Loading was stopped \(Page\.stopLoading\)/);
+    expect(error.timeoutMs).toBeLessThan(2000); // a step budget, below the call's
+    expect(sent(p)).toContain("Page.stopLoading");
+
+    const listed = await handleDevtoolsToolCall("Target.getTargets", {});
+    const row = listed.targets.find((t) => t.targetId === "p88-slow");
+    expect(row.navigation.status).toBe("error");
+    expect(row.busy).toBeUndefined();
+  }, 15000);
+
+  it("case 1: a refused connection is returned as that error and recorded on the target", async () => {
+    const p = page();
+    p.goto.mockRejectedValue(new Error("net::ERR_CONNECTION_REFUSED at http://10.0.0.1:1/x"));
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-refused" });
+    await expect(handleDevtoolsToolCall("Page.navigate", { targetId: "p88-refused", url: "http://10.0.0.1:1/x" }))
+      .rejects.toThrow(/ERR_CONNECTION_REFUSED/);
+    expect(sent(p)).not.toContain("Page.stopLoading");
+    const listed = await handleDevtoolsToolCall("Target.getTargets", {});
+    expect(listed.targets.find((t) => t.targetId === "p88-refused").navigation).toMatchObject({ status: "error" });
+  });
+
+  it("case 4: a navigation replaced by another one says so and where the tab is", async () => {
+    const p = page();
+    p.goto.mockRejectedValue(new Error("net::ERR_ABORTED at https://slow.example/"));
+    p.url.mockReturnValue("https://user.example/");
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-replaced" });
+    const error = await handleDevtoolsToolCall("Page.navigate", { targetId: "p88-replaced", url: "https://slow.example/" }).catch((e) => e);
+    expect(error.code).toBe("NAVIGATION_REPLACED");
+    expect(error.message).toMatch(/replaced by another one .* it is at https:\/\/user\.example\//);
+  });
+
+  it("B4: a tab closed while an expression ran is reported as closed, not as a navigation", async () => {
+    let closed = false;
+    const p = page({ isClosed: vi.fn(() => closed) });
+    evalReplies(p, async () => {
+      closed = true;
+      throw new Error("Protocol error (Runtime.evaluate): Inspected target navigated or closed");
+    });
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-closed" });
+    const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-closed", expression: "new Promise(() => {})" }).catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.code).toBe("TARGET_CLOSED");
+    expect(error.message).toMatch(/was closed while Runtime\.evaluate ran/);
+  });
+
+  it("a timed-out call names the step it was stuck on and shows the target as busy meanwhile", async () => {
+    const p = page();
+    p.evaluate.mockImplementation(() => new Promise(() => {}));
+    p.createCDPSession.mockResolvedValue({ send: vi.fn(() => new Promise(() => {})), detach: vi.fn() });
+    getBrowserManager.mockResolvedValue(manager(p, { opMs: 1000 }));
+    const { handleDevtoolsToolCall, formatDevtoolsToolResponse } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-busy" });
+    const pending = handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-busy", expression: "x" }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 100));
+    const listed = await handleDevtoolsToolCall("Target.getTargets", {});
+    const row = listed.targets.find((t) => t.targetId === "p88-busy");
+    expect(row.busy).toMatchObject({ operation: "Runtime.evaluate", step: "running the expression in the page" });
+    expect(formatDevtoolsToolResponse("Target.getTargets", listed).content[0].text).toMatch(/⏳ busy: Runtime\.evaluate — running the expression in the page/);
+    const error = await pending;
+    expect(error.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(error.message).toMatch(/running the expression in the page|stopping the expression/);
+  }, 15000);
+
+  it("plan 90 B2: a tool result never reports its own call as busy", async () => {
+    const p = page();
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "b2-self" });
+    p.keyboard = { down: vi.fn(), up: vi.fn(), press: vi.fn(), type: vi.fn(), sendCharacter: vi.fn() };
+    const result = await handleDevtoolsToolCall("Input.dispatchKeyEvent", { targetId: "b2-self", key: "Enter" }).catch((e) => ({ error: e }));
+    if (!result.error) expect(result.busy).toBeUndefined();
+    const reloaded = await handleDevtoolsToolCall("Page.reload", { targetId: "b2-self" }).catch(() => ({}));
+    expect(reloaded.busy).toBeUndefined();
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: "b2-self" });
+  });
+
+  it("plan 90 B2: a quick read beside a long write does not hide the write in getTargets", async () => {
+    const p = page();
+    p.evaluate.mockImplementation(() => new Promise(() => {}));
+    p.createCDPSession.mockResolvedValue({ send: vi.fn(() => new Promise(() => {})), detach: vi.fn() });
+    getBrowserManager.mockResolvedValue(manager(p, { opMs: 1500 }));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "b2-pair" });
+    const write = handleDevtoolsToolCall("Runtime.evaluate", { targetId: "b2-pair", expression: "x" }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 100));
+    // A read on the same tab starts and finishes (or fails) while the write is still running.
+    await handleDevtoolsToolCall("Network.getRequests", { targetId: "b2-pair" }).catch(() => {});
+    const listed = await handleDevtoolsToolCall("Target.getTargets", {});
+    const row = listed.targets.find((t) => t.targetId === "b2-pair");
+    expect(row.busy).toMatchObject({ operation: "Runtime.evaluate" });
+    await write;
+    await handleDevtoolsToolCall("Target.closeTarget", { targetId: "b2-pair" }).catch(() => {});
+  }, 15000);
+
+  it("B3: a relay tab opened under navigator's own id is listed once, with the url and title the browser shows", async () => {
+    const { relayServer } = await import("../src/relay-server.js");
+    relayServer._entries.set("R88", {
+      name: "R88",
+      status: "connected",
+      ws: { readyState: 1, OPEN: 1 },
+      tabsAt: Date.now(),
+      tabs: [
+        { targetId: "REAL-88", type: "page", url: "chrome-error://chromewebdata/", title: "10.0.0.1" },
+        { targetId: "OTHER-88", type: "page", url: "https://other/", title: "Other" },
+      ],
+      clients: new Map(),
+    });
+    try {
+      const p = page({ realId: "REAL-88", url: vi.fn().mockReturnValue("http://10.0.0.1:1/stale") });
+      const m = manager(p, { addOns: [{ name: "R88", type: "navigator-cdp", status: "connected" }] });
+      getBrowserManager.mockResolvedValue(m);
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-alias", browser: "R88" });
+      const listed = await handleDevtoolsToolCall("Target.getTargets", {});
+      const ids = listed.targets.map((t) => t.targetId);
+      expect(ids).toContain("p88-alias");
+      expect(ids).not.toContain("REAL-88");
+      expect(ids).toContain("OTHER-88");
+      const row = listed.targets.find((t) => t.targetId === "p88-alias");
+      expect(row).toMatchObject({ realTargetId: "REAL-88", url: "chrome-error://chromewebdata/", title: "10.0.0.1" });
+    } finally {
+      relayServer._entries.delete("R88");
+    }
+  });
+
+  it("case 5: a queued navigate sizes its load wait from what is left of its call, so it cannot outlive it", async () => {
+    const p = page();
+    const timeouts = [];
+    p.goto.mockImplementation((_url, { timeout }) => {
+      timeouts.push(timeout);
+      return new Promise((_, reject) => setTimeout(() => {
+        const e = new Error(`Navigation timeout of ${timeout} ms exceeded`);
+        e.name = "TimeoutError";
+        reject(e);
+      }, timeout));
+    });
+    getBrowserManager.mockResolvedValue(manager(p, { opMs: 6000 }));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-queue" });
+    const first = handleDevtoolsToolCall("Page.navigate", { targetId: "p88-queue", url: "https://a.example/" }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 50));
+    const second = handleDevtoolsToolCall("Page.navigate", { targetId: "p88-queue", url: "https://b.example/" }).catch((e) => e);
+    const [e1, e2] = await Promise.all([first, second]);
+    expect(e1.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(e2.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+    expect(timeouts[0]).toBeLessThanOrEqual(2500);   // 6000 budget − 3500 cancel reserve
+    expect(timeouts[0]).toBeGreaterThan(2400);
+    expect(timeouts[1]).toBeLessThan(timeouts[0]); // the queued one got only what was left
+    const started = Date.now();
+    evalReplies(p, 2);
+    expect((await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-queue", expression: "1+1" })).result).toBe(2);
+    expect(Date.now() - started).toBeLessThan(500);
+  }, 20000);
+
+  it("case 8: a load started by Target.createTarget that times out is stopped", async () => {
+    const p = page();
+    p.goto.mockImplementation(async () => {
+      const e = new Error("Navigation timeout of 100 ms exceeded");
+      e.name = "TimeoutError";
+      throw e;
+    });
+    getBrowserManager.mockResolvedValue(manager(p));
+    const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+    await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-create-slow", url: "https://slow.example/" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent(p)).toContain("Page.stopLoading");
+  });
+
+  describe("on a relay (user) browser", () => {
+    const addOns = [{ name: "R88r", type: "navigator-cdp", status: "connected" }];
+    let relayServer;
+    beforeEach(async () => {
+      relayServer = (await import("../src/relay-server.js")).relayServer;
+      relayServer._entries.set("R88r", { name: "R88r", status: "connected", ws: { readyState: 1, OPEN: 1 }, tabsAt: Date.now(), tabs: [{ targetId: "REAL-R", type: "page", url: "https://r/", title: "R" }], clients: new Map() });
+    });
+    afterEach(() => {
+      relayServer._entries.delete("R88r");
+      vi.restoreAllMocks();
+    });
+
+    it("case 6: a busy loop runs with V8's own timeout (terminateExecution is refused by the extension)", async () => {
+      const p = page({ realId: "REAL-R" });
+      const cdp = vi.spyOn(relayServer, "sendCdpCommand").mockResolvedValueOnce({
+        result: { exceptionDetails: { text: "Uncaught", exception: { description: "Error: Execution was terminated" } } }
+      }).mockResolvedValueOnce({ result: { result: { type: "number", value: 2 } } });
+      getBrowserManager.mockResolvedValue(manager(p, { addOns }));
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-spin", browser: "R88r" });
+      const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-spin", expression: "while(true){}" }).catch((e) => e);
+      expect(error.code).toBe("DEVTOOLS_OPERATION_TIMEOUT");
+      expect(error.message).toMatch(/expression was stopped at its deadline/);
+      const sentCall = cdp.mock.calls[0][1];
+      expect(sentCall).toMatchObject({ method: "Runtime.evaluate", targetId: "REAL-R" });
+      expect(sentCall.params.timeout).toBe(error.timeoutMs);
+      expect(sentCall.params.timeout).toBeLessThanOrEqual(58000); // capped under the relay's 60 s reply deadline
+      expect(cdp.mock.calls.map((c) => c[1].method)).not.toContain("Runtime.terminateExecution");
+      const next = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-spin", expression: "1+1" });
+      expect(next.result).toBe(2);
+    });
+
+    it("a thrown error comes back as the expression's message", async () => {
+      const p = page({ realId: "REAL-R" });
+      vi.spyOn(relayServer, "sendCdpCommand").mockResolvedValueOnce({
+        result: { exceptionDetails: { text: "Uncaught", exception: { description: "ReferenceError: nope is not defined  [evaluated: nope]\n    at <anonymous>:1:1" } } }
+      });
+      getBrowserManager.mockResolvedValue(manager(p, { addOns }));
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-throw", browser: "R88r" });
+      await expect(handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-throw", expression: "nope" }))
+        .rejects.toThrow(/^nope is not defined  \[evaluated: nope\]$/);
+    });
+
+    it("case 9: after the browser link drops and comes back, the same id drives the same tab on the new connection", async () => {
+      const oldBrowser = { connected: true };
+      const oldPage = page({ realId: "REAL-R" });
+      oldPage.browser = () => oldBrowser;
+      const newPage = page({ realId: "REAL-R" });
+      newPage.browser = () => ({ connected: true });
+      newPage.title.mockResolvedValue("After");
+      const m = manager(oldPage, { addOns });
+      m.attachToExistingTarget = vi.fn().mockResolvedValue({ page: newPage, backend: "R88r" });
+      getBrowserManager.mockResolvedValue(m);
+      vi.spyOn(relayServer, "sendCdpCommand").mockResolvedValue({ result: { result: { type: "string", value: "new" } } });
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-reconnect", browser: "R88r" });
+      oldBrowser.connected = false; // the link dropped; navigator reconnected
+      const r = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-reconnect", expression: "1" });
+      expect(r.result).toBe("new");
+      expect(m.attachToExistingTarget).toHaveBeenCalledWith("REAL-R", expect.anything());
+    });
+
+    it("case 9: a navigation cut off by the drop is stopped over the relay before re-attaching", async () => {
+      const oldBrowser = { connected: true };
+      const oldPage = page({ realId: "REAL-R" });
+      oldPage.browser = () => oldBrowser;
+      oldPage.goto.mockImplementation(async () => { oldBrowser.connected = false; throw new Error("Protocol error (Page.navigate): browser disconnected"); });
+      const newPage = page({ realId: "REAL-R" });
+      newPage.browser = () => ({ connected: true });
+      const m = manager(oldPage, { addOns });
+      const order = [];
+      m.attachToExistingTarget = vi.fn(async () => { order.push("attach"); return { page: newPage, backend: "R88r" }; });
+      getBrowserManager.mockResolvedValue(m);
+      vi.spyOn(relayServer, "sendCdpCommand").mockImplementation(async (_name, cmd) => {
+        order.push(cmd.method);
+        return { result: cmd.method === "Runtime.evaluate" ? { result: { value: 1 } } : {} };
+      });
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-cut", browser: "R88r" });
+      const cut = await handleDevtoolsToolCall("Page.navigate", { targetId: "p88-r-cut", url: "https://slow.example/" }).catch((e) => e);
+      expect(cut.code).toBe("CONNECTION_LOST");
+      expect(cut.message).toMatch(/connection to R88r dropped while it ran \(Protocol error \(Page\.navigate\): browser disconnected\)/);
+      expect(cut.message).toMatch(/next call on this target re-attaches/);
+      await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-cut", expression: "1" });
+      expect(order.slice(0, 2)).toEqual(["Page.stopLoading", "attach"]);
+    });
+
+    it("case 9: a tab that is gone after the reconnect is reported as lost, not hung", async () => {
+      const oldBrowser = { connected: true };
+      const oldPage = page({ realId: "REAL-GONE" });
+      oldPage.browser = () => oldBrowser;
+      const m = manager(oldPage, { addOns });
+      m.attachToExistingTarget = vi.fn().mockResolvedValue({ notFound: true, failure: "no such target" });
+      getBrowserManager.mockResolvedValue(m);
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-gone", browser: "R88r" });
+      oldBrowser.connected = false;
+      await expect(handleDevtoolsToolCall("Runtime.evaluate", { targetId: "p88-r-gone", expression: "1" }))
+        .rejects.toThrow(/connection to its browser dropped and the tab was not there/);
+    });
+
+    it("case 8: a screenshot of a background tab fails at once with what to do", async () => {
+      const p = page({ realId: "REAL-R" });
+      p.evaluate.mockResolvedValue("hidden");
+      p.screenshot = vi.fn(() => new Promise(() => {}));
+      getBrowserManager.mockResolvedValue(manager(p, { addOns }));
+      const { handleDevtoolsToolCall, captureTargetScreenshot } = await import("../src/devtools.js");
+      await handleDevtoolsToolCall("Target.createTarget", { targetId: "p88-r-shot", browser: "R88r" });
+      const started = Date.now();
+      const error = await captureTargetScreenshot({ targetId: "p88-r-shot" }).catch((e) => e);
+      expect(error.code).toBe("TARGET_NOT_VISIBLE");
+      expect(error.message).toMatch(/Run Target\.activateTarget/);
+      expect(p.screenshot).not.toHaveBeenCalled();
+      expect(Date.now() - started).toBeLessThan(1000);
+    });
+  });
+
+  it("B5: the first call on a not-yet-adopted user tab gets the user-browser budget", async () => {
+    const { relayServer } = await import("../src/relay-server.js");
+    relayServer._entries.set("R88b", { name: "R88b", status: "connected", ws: { readyState: 1, OPEN: 1 }, tabsAt: Date.now(), tabs: [{ targetId: "USER-TAB-88", type: "page", url: "https://u/", title: "U" }], clients: new Map() });
+    try {
+      getBrowserManager.mockResolvedValue({
+        ...manager(page(), { opMs: 300 }),
+        attachToExistingTarget: vi.fn(() => new Promise(() => {})),
+      });
+      const { handleDevtoolsToolCall } = await import("../src/devtools.js");
+      const error = await handleDevtoolsToolCall("Runtime.evaluate", { targetId: "USER-TAB-88", expression: "1" }).catch((e) => e);
+      expect(error.timeoutMs).toBe(900); // 3 × 300
+      expect(error.message).toMatch(/while attaching to the tab/);
+    } finally {
+      relayServer._entries.delete("R88b");
+    }
+  }, 10000);
 });

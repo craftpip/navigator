@@ -112,12 +112,23 @@ export function finalizeFetchResult(result, navigation = null) {
 export async function detectBotChallenge(page) {
   try {
     return await page.evaluate(() => {
-      const title = document.title || "";
+      const title = (document.title || "").trim();
       const bodyText = (document.body?.innerText || "").trim();
-      const html = (document.documentElement?.outerHTML || "").toLowerCase();
-      if (html.includes("cf-browser-verification") || html.includes("__cf_challenge") || /just a moment|performing security verification|security service to protect/i.test(`${title}\n${bodyText}`)) return "Cloudflare challenge";
-      if (html.includes("data-dome") || bodyText.includes("Please enable JS") || bodyText.includes("disable any ad blocker")) return "DataDome challenge";
-      if (!title && !bodyText && !document.querySelector("img, video, canvas, iframe, embed, object, svg")) {
+      const has = (selector) => {
+        try { return Boolean(document.querySelector(selector)); } catch { return false; }
+      };
+      // A challenge interstitial is a short page. A real article that merely
+      // quotes "just a moment" or an ad-blocker nag is long, so block wording
+      // only counts on a short page (plan 90 P3: such pages used to fail with
+      // empty text). Signals are DOM lookups — the old check lowercased the
+      // page's whole outerHTML on every call.
+      const shortPage = bodyText.length < 1500;
+      if (has("#challenge-form, #challenge-stage, #cf-challenge-running, .cf-browser-verification, script[src*='/cdn-cgi/challenge-platform/']")) return "Cloudflare challenge";
+      if (/^just a moment\b/i.test(title)) return "Cloudflare challenge";
+      if (shortPage && /performing security verification|security service to protect|checking your browser before/i.test(bodyText)) return "Cloudflare challenge";
+      if (shortPage && has("iframe[src*='captcha-delivery.com'], script[src*='ct.captcha-delivery.com']")) return "DataDome challenge";
+      if (shortPage && /please enable js and disable any ad blocker/i.test(bodyText)) return "DataDome challenge";
+      if (!title && !bodyText && !has("img, video, canvas, iframe, embed, object, svg")) {
         return "Empty page — the page rendered no title and no text (possible block or script-only page)";
       }
       return null;

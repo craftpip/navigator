@@ -89,18 +89,129 @@ var Config = {
     chrome.storage.local.set({ browserDescription: description || '' }, callback || function() {});
   },
 
-  getSessionToken: function(callback) {
-    chrome.storage.local.get(['sessionToken'], function(result) {
-      callback(result.sessionToken || null);
+  // ------------------------------------------------------------------
+  // Session tokens are bound to the server that issued them (plan 86).
+  //
+  // Storage: `sessionTokens` = { <serverKey>: <token> }. A token is only
+  // ever presented to the server it came from — switching the URL to a
+  // different navigator never leaks the old pairing proof to it.
+  //
+  // serverKey normalization (shared with the Firefox extension):
+  //   lowercase `host:port`, scheme dropped — ws/wss/http/https to the same
+  //   host:port are ONE server identity (wss→ws fallback reaches the same
+  //   relay). The port is the one that is actually dialed: explicit port
+  //   wins; a bare host (no scheme) means navigator's default 1994; a
+  //   scheme without a port means the scheme default (ws/http 80,
+  //   wss/https 443). Paths, query strings and trailing slashes are ignored.
+  //   e.g. "WSS://Relay.Example:1994/relay" -> "relay.example:1994",
+  //        "10.69.1.164" -> "10.69.1.164:1994", "ws://relay" -> "relay:80".
+  //
+  // Migration: the legacy single `sessionToken` key (pre-plan-86 installs)
+  // is moved under the key of the currently saved `serverUrl` the first
+  // time any token accessor runs, so an already-paired browser reconnects
+  // silently with no new PIN. A legacy token with no saved URL cannot be
+  // bound to any server and is dropped.
+  serverKey: function(raw) {
+    var input = String(raw || '').trim().toLowerCase();
+    if (!input) return '';
+    var scheme = '';
+    var schemeIdx = input.indexOf('://');
+    if (schemeIdx !== -1) {
+      scheme = input.substring(0, schemeIdx);
+      input = input.substring(schemeIdx + 3);
+    }
+    var hostPort = input.split(/[\/?#]/)[0].replace(/:+$/, '');
+    if (!hostPort) return '';
+    var host = hostPort;
+    var port = '';
+    if (hostPort.charAt(0) === '[') {
+      // IPv6 literal: [::1]:1994
+      var close = hostPort.indexOf(']');
+      host = close === -1 ? hostPort : hostPort.substring(0, close + 1);
+      var rest = close === -1 ? '' : hostPort.substring(close + 1);
+      if (rest.charAt(0) === ':') port = rest.substring(1);
+    } else {
+      var colon = hostPort.lastIndexOf(':');
+      if (colon !== -1) {
+        host = hostPort.substring(0, colon);
+        port = hostPort.substring(colon + 1);
+      }
+    }
+    if (!port) {
+      if (!scheme) port = '1994';
+      else if (scheme === 'wss' || scheme === 'https') port = '443';
+      else port = '80';
+    }
+    return host + ':' + port;
+  },
+
+  /** Read the token map, migrating the legacy single key first. */
+  _loadSessionTokens: function(callback) {
+    chrome.storage.local.get(['sessionTokens', 'sessionToken', 'serverUrl'], function(result) {
+      var map = (result.sessionTokens && typeof result.sessionTokens === 'object') ? result.sessionTokens : {};
+      var copy = {};
+      Object.keys(map).forEach(function(k) { if (map[k]) copy[k] = map[k]; });
+      if (!result.sessionToken) { callback(copy); return; }
+      var key = Config.serverKey(result.serverUrl);
+      if (key && !copy[key]) copy[key] = result.sessionToken;
+      chrome.storage.local.set({ sessionTokens: copy }, function() {
+        chrome.storage.local.remove('sessionToken', function() { callback(copy); });
+      });
     });
   },
 
+  getSessionTokenFor: function(serverUrl, callback) {
+    var key = Config.serverKey(serverUrl);
+    Config._loadSessionTokens(function(map) {
+      callback(key && map[key] ? map[key] : null);
+    });
+  },
+
+  saveSessionTokenFor: function(serverUrl, token, callback) {
+    var key = Config.serverKey(serverUrl);
+    Config._loadSessionTokens(function(map) {
+      if (!key) { (callback || function() {})(); return; }
+      if (token) map[key] = token; else delete map[key];
+      chrome.storage.local.set({ sessionTokens: map }, callback || function() {});
+    });
+  },
+
+  clearSessionTokenFor: function(serverUrl, callback) {
+    Config.saveSessionTokenFor(serverUrl, null, callback);
+  },
+
+  // Convenience forms scoped to the currently saved server URL.
+  getSessionToken: function(callback) {
+    Config.getServerUrl(function(url) { Config.getSessionTokenFor(url, callback); });
+  },
+
   saveSessionToken: function(token, callback) {
-    chrome.storage.local.set({ sessionToken: token }, callback || function() {});
+    Config.getServerUrl(function(url) { Config.saveSessionTokenFor(url, token, callback); });
   },
 
   clearSessionToken: function(callback) {
-    chrome.storage.local.remove('sessionToken', callback || function() {});
+    Config.getServerUrl(function(url) { Config.clearSessionTokenFor(url, callback); });
+  },
+
+  // Hosts (serverKey) this browser has reached over wss://. A bare host
+  // entry ("10.0.0.5") normally tries wss then falls back to ws; once a
+  // secure connection to that server has succeeded, the plaintext fallback
+  // is dropped for it so a network attacker cannot force a downgrade and
+  // read the session token off the wire.
+  getSecureServers: function(callback) {
+    chrome.storage.local.get(['secureServers'], function(result) {
+      var map = (result.secureServers && typeof result.secureServers === 'object') ? result.secureServers : {};
+      callback(map);
+    });
+  },
+
+  markSecureServer: function(serverUrl, callback) {
+    var key = Config.serverKey(serverUrl);
+    Config.getSecureServers(function(map) {
+      if (!key || map[key]) { (callback || function() {})(); return; }
+      map[key] = true;
+      chrome.storage.local.set({ secureServers: map }, callback || function() {});
+    });
   },
 
   getAutoConnect: function(callback) {

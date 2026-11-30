@@ -25,7 +25,7 @@ export const HINT_BLOCK_FORMATS = [
 ];
 
 export const FLOW_ACTIONS = ["extract", "click", "wait", "type", "navigate"];
-export const FLOW_STATES = ["visible", "attached", "hidden"];
+export const FLOW_STATES = ["visible", "attached", "hidden", "detached"];
 export const FLOW_ACTION_LABELS = {
   extract: "Extract",
   click: "Click",
@@ -134,4 +134,6 @@ export function hintUrlMismatch(hint, url) {
   return { domainOk, pathOk };
 }
 
-export const KEEP_TEST_TARGET_ID = "hint-test-panel";
+// One kept test tab per console tab: a shared id made two open consoles close
+// each other's test tab.
+export const KEEP_TEST_TARGET_ID = `hint-test-${Math.random().toString(36).slice(2, 10)}`;

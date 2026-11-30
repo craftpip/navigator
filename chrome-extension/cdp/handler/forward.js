@@ -8,17 +8,21 @@ var ForwardHandler = (function() {
   function execute(context) {
     var method = context.method;
     var params = context.params || {};
-    var sessionId = context.sessionId;
     var state = context._state;
-    var tabId = context.tabId || resolveTabIdFromState(sessionId, state);
+    var target = resolveTarget(context, state);
 
+    if (target.error) {
+      Logger.warn('[Forward] ' + target.error.message + ':', context.sessionId, method);
+      return Promise.reject(target.error);
+    }
+    var tabId = target.tabId;
     if (!tabId) {
-      return Promise.reject({ code: -32000, message: 'No target found for command: ' + method });
+      return Promise.reject({ code: CDPError.SERVER_ERROR, message: 'No target found for command: ' + method });
     }
 
     if (state && state.isTabAttached && !state.isTabAttached(tabId)) {
       Logger.warn('[Forward] Tab not attached, skipping:', method, tabId);
-      return Promise.reject({ code: -32000, message: 'Tab not attached: ' + tabId });
+      return Promise.reject({ code: CDPError.SERVER_ERROR, message: 'Tab not attached: ' + tabId });
     }
 
     return ensureVisibleFor(method, tabId, params).then(function() {
@@ -26,6 +30,27 @@ var ForwardHandler = (function() {
         return result || {};
       });
     });
+  }
+
+  /**
+   * Which tab a forwarded command runs on (plan 86, shared with Firefox):
+   *   - explicit `tabId` on the message wins;
+   *   - a sessionId we issued runs on that session's tab;
+   *   - an unknown/stale sessionId is an error (-32001) — NEVER the current
+   *     tab: guessing ran commands (input, navigation, evaluate) on whatever
+   *     tab was attached last, i.e. possibly the user's own;
+   *   - no sessionId (or the tabless browser pseudo-session) keeps the
+   *     historical meaning: the current tab.
+   */
+  function resolveTarget(context, state) {
+    if (context.tabId) return { tabId: context.tabId };
+    var sessionId = context.sessionId;
+    if (sessionId && sessionId !== CDPUtils.BROWSER_SESSION_ID) {
+      var tabId = state && state.getSessionTabId ? state.getSessionTabId(sessionId) : null;
+      if (tabId == null) return { error: CDPError.sessionNotFound() };
+      return { tabId: tabId };
+    }
+    return { tabId: state && state.getCurrentTabId ? state.getCurrentTabId() : null };
   }
 
   function ensureVisibleFor(method, tabId, params) {
@@ -47,24 +72,8 @@ var ForwardHandler = (function() {
     });
   }
 
-  function resolveTabIdFromSession(sessionId, state) {
-    if (sessionId && state && state.sessionIdToTabId && state.sessionIdToTabId.has(sessionId)) {
-      return state.sessionIdToTabId.get(sessionId);
-    }
-    return null;
-  }
-
-  function resolveTabIdFromState(sessionId, state) {
-    if (sessionId && state && state.sessionIdToTabId && state.sessionIdToTabId.has(sessionId)) {
-      return state.sessionIdToTabId.get(sessionId);
-    }
-    if (state && state.getCurrentTabId) {
-      return state.getCurrentTabId();
-    }
-    return null;
-  }
-
   return {
-    execute: execute
+    execute: execute,
+    resolveTarget: resolveTarget
   };
 })();

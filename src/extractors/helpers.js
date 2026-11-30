@@ -148,7 +148,7 @@ export function markdownVisibleTextLength(markdown) {
   return String(markdown || "")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"]*")?\)/g, "]")
-    .replace(/[\[\]*_`#>|~]/g, "")
+    .replace(/[[\]*_`#>|~]/g, "")
     .replace(/\s+/g, " ")
     .trim().length;
 }

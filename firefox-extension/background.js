@@ -25,7 +25,7 @@
         // The durable connection intent lives in storage (survives event-page
         // suspension); in-memory State is ephemeral and wipes on suspend.
         Config.getPendingConnecting(function(pending) {
-          chrome.storage.local.get(['serverUrl', 'browserName', 'browserDescription', 'autoConnect', 'bidiUrl', 'sessionToken'], function(result) {
+          chrome.storage.local.get(['serverUrl', 'browserName', 'browserDescription', 'autoConnect', 'bidiUrl'], function(result) {
             if (pending.pending) {
               // A connect was in flight (or the popup closed during it).
               // Restore the attempted values + spinner from the durable flag.
@@ -53,6 +53,9 @@
               state.browserDescription = result.browserDescription || '';
             }
             var allTabs = [];
+            // Paired = holds a token issued by the server shown in the popup
+            // (tokens are bound per server, plan 87).
+            Config.getSessionTokenFor(state.serverUrl || result.serverUrl || '', function(serverToken) {
             chrome.tabs.query({}, function(tabs) {
               allTabs = (tabs || []).map(function(tab) {
                 var contextId = CDPSessionManager.contextIdForTab(tab.id);
@@ -76,8 +79,8 @@
                 serverUrl: state.serverUrl || '',
                 browserName: state.browserName || '',
                 autoConnect: result.autoConnect !== false,
-                paired: !!result.sessionToken,
-                hasToken: !!result.sessionToken,
+                paired: !!serverToken,
+                hasToken: !!serverToken,
                 connectedAt: State.getConnectedAt(),
                 cdpClients: State.getCDPClients(),
                 tabs: allTabs,
@@ -85,6 +88,7 @@
                 bidiUrl: result.bidiUrl || Config.defaultBidiUrl,
                 bidiError: State.getBidiError()
               });
+            });
             });
           });
         });
@@ -221,6 +225,40 @@
       }
     });
 
+  // ---------------------------------------------------------------- wiring
+  // In-memory module wiring + tab events, registered synchronously at module
+  // top-level on every event-page wake (never gated on init(), which a
+  // throw could cut short). Commit 13802c7 dropped these when it moved the
+  // message listener out of init(): without them no BiDi event ever reached
+  // navigator, contexts created by Target.createTarget never paired with
+  // their tab, and the badge/popup never heard about connection changes.
+
+  // Connection state broadcasts → badge + popup.
+  ConnectionManager.addListener(function(message) {
+    Badge.update();
+    broadcast(message);
+  });
+
+  // BiDi events (Firefox Remote Agent) → CDP events forwarded to navigator.
+  BidiClient.setListener(function(bidiEvent) {
+    Mapper.handleBiDiEvent(bidiEvent);
+  });
+
+  // BiDi connection state → badge + popup.
+  BidiClient.addStatusListener(function() {
+    Badge.update();
+    broadcast({ type: 'bidi-status-changed' });
+  });
+
+  // Pair BiDi contexts created via browsingContext.create with their real
+  // tab (the BiDi side only knows context ids, the tabs API only tab ids).
+  chrome.tabs.onCreated.addListener(function(tab) {
+    CDPSessionManager.handleTabCreated(tab);
+  });
+  chrome.tabs.onRemoved.addListener(function(tabId) {
+    CDPSessionManager.handleTabRemoved(tabId);
+  });
+
   // Tab create/close/navigate → push the tab list so navigator's cache stays
   // current. Top-level for the same reason as the message listener above:
   // tab events must wake a suspended event page. Guarded: it is an
@@ -235,6 +273,11 @@
   // Connection + runtime listeners and durable-flag recovery (runs on every
   // wake once the message listener above is registered).
   function init() {
+    // Touch the token store once per wake so a pre-plan-87 install's single
+    // `sessionToken` is migrated under its saved server before anything
+    // else reads it (the accessors migrate lazily too).
+    Config.getSessionToken(function() {});
+
     // Only ever auto-connect when a pairing was actually completed before:
     // a saved URL AND a saved session token. Fresh installs / cleared server
     // URLs stay Off and wait for the user. Explicit disconnect disables
@@ -274,15 +317,11 @@
         // commit it before connecting — otherwise a suspension between the
         // popup save and the handshake would drop it from the hello.
         Config.saveBrowserDescription(pending.browserDescription, function() {
-          Config.getSessionToken(function(token) {
-            // No token yet → this was a first-time pairing; pass the URL through
-            // so connect() doesn't rely on saved serverUrl alone.
-            if (!token && pending.serverUrl) {
-              ConnectionManager.connect({ serverUrl: pending.serverUrl });
-            } else {
-              ConnectionManager.connect();
-            }
-          });
+          // Always dial the server the user was connecting to: the saved
+          // serverUrl may still be the previous one if the event page was
+          // suspended before the popup's save landed, and connect() picks
+          // the token bound to whichever URL it dials (plan 87).
+          ConnectionManager.connect(pending.serverUrl ? { serverUrl: pending.serverUrl } : {});
         });
       });
     }

@@ -20,8 +20,15 @@ var CDPSessionManager = (function() {
   var _tabContexts = new Map();   // tabId -> contextId
   var _knownContexts = new Set(); // every context id we've ever seen
   var _windowContexts = new Set();// context ids created as type:'window' (plan 56)
-  var _unpairedContexts = [];     // context ids awaiting a tabs.onCreated
-  var _stashedTabIds = [];        // tab ids awaiting a browsingContext.create reply
+  var _unpairedContexts = [];     // { contextId, at } awaiting a tabs.onCreated
+  var _stashedTabIds = [];        // { tabId, at } awaiting a browsingContext.create reply
+  var _createsInFlight = 0;       // browsingContext.create commands awaiting a reply
+  var _createdContexts = new Set();// contexts navigator created (Target.createTarget)
+
+  // A create reply and its tabs.onCreated arrive within milliseconds of each
+  // other; anything older in a pairing queue belongs to something else and
+  // must not be paired (a stale entry would bind a context to the wrong tab).
+  var PAIRING_WINDOW_MS = 5000;
 
   // ------------------------------------------------------------ mapping
 
@@ -39,33 +46,60 @@ var CDPSessionManager = (function() {
   function contextIdForTab(tabId) { return _tabContexts.get(tabId) || null; }
   function tabIdForContext(contextId) { return _contextTabs.get(contextId) || null; }
 
+  function _fresh(entry) { return Date.now() - entry.at <= PAIRING_WINDOW_MS; }
+
+  /**
+   * Bracket a browsingContext.create command (SpecialHandler). Only tabs
+   * that appear while one of OUR creates is in flight may be stashed for
+   * pairing — a tab the user opens by hand (Ctrl+T, a link) at any other
+   * time must never be bound to the next context navigator creates.
+   */
+  function beginCreate() { _createsInFlight++; }
+  function endCreate() { if (_createsInFlight > 0) _createsInFlight--; }
+
   /** Called when a browsingContext.create reply lands with a context id. */
   function noteContextCreated(contextId, opts) {
     _knownContexts.add(contextId);
+    _createdContexts.add(contextId);
     if (opts && opts.window) _windowContexts.add(contextId);
+    _stashedTabIds = _stashedTabIds.filter(_fresh);
     if (_stashedTabIds.length) {
-      addContextMapping(contextId, _stashedTabIds.shift());
+      _pairContextWithTab(contextId, _stashedTabIds.shift().tabId);
     } else {
-      _unpairedContexts.push(contextId);
+      _unpairedContexts.push({ contextId: contextId, at: Date.now() });
     }
   }
 
-  /** Called on tabs.onCreated — pairs the newest context (FIFO) with the tab. */
+  function _pairContextWithTab(contextId, tabId) {
+    addContextMapping(contextId, tabId);
+    // Window-created contexts (plan 56) must NOT be tab-hidden — hiding the
+    // only tab of a fresh window leaves the user staring at an empty window.
+    if (!_windowContexts.has(contextId)) {
+      TabIsolation.isolate(tabId);
+    }
+  }
+
+  /** Called on tabs.onCreated — pairs the oldest waiting context (FIFO) with the tab. */
   function handleTabCreated(tab) {
     var tabId = tab && tab.id;
     if (!tabId) return;
+    _unpairedContexts = _unpairedContexts.filter(_fresh);
     if (_unpairedContexts.length) {
-      var contextId = _unpairedContexts.shift();
-      addContextMapping(contextId, tabId);
-      // Window-created contexts (plan 56) must NOT be tab-hidden — hiding the
-      // only tab of a fresh window leaves the user staring at an empty window.
-      if (!_windowContexts.has(contextId)) {
-        TabIsolation.isolate(tabId);
-      }
-    } else {
-      _stashedTabIds.push(tabId);
+      _pairContextWithTab(_unpairedContexts.shift().contextId, tabId);
+    } else if (_createsInFlight > 0) {
+      _stashedTabIds.push({ tabId: tabId, at: Date.now() });
     }
+    // else: a tab the user opened — nothing of ours is waiting for it.
   }
+
+  /** tabs.onRemoved — forget a closed tab everywhere it could be pending. */
+  function handleTabRemoved(tabId) {
+    _stashedTabIds = _stashedTabIds.filter(function(e) { return e.tabId !== tabId; });
+    if (State.getCurrentTabId() === tabId) State.setCurrentTabId(null);
+  }
+
+  /** Contexts navigator itself created and that are still open. */
+  function getCreatedContexts() { return Array.from(_createdContexts); }
 
   /** True when the context was created as a real window (plan 56). */
   function isWindowContext(contextId) {
@@ -137,6 +171,7 @@ var CDPSessionManager = (function() {
       State.removeCDPClient(pair[0]);
     });
     State.getAttachedTabIds().forEach(function(t) { State.removeAttachedTab(t); });
+    State.setCurrentTabId(null);
     return Promise.resolve();
   }
 
@@ -269,8 +304,61 @@ var CDPSessionManager = (function() {
     return getKnownContexts().filter(function(c) { return !_contextTabs.has(c); });
   }
 
+  /**
+   * Tell navigator's relay a tab's CDP session is gone (same message the
+   * Chrome extension sends from chrome.debugger.onDetach). The relay drops
+   * Target.detachedFromTarget cdp_events from extensions and relies on this
+   * to emit the session-scoped detach puppeteer's page.close() waits for and
+   * to purge its stale session maps.
+   */
+  function _sendTabDetached(tabId, reason) {
+    if (tabId == null) return;
+    try {
+      ConnectionManager.send({ type: 'tab_detached', tabId: tabId, reason: reason || '' });
+    } catch (e) {}
+  }
+
+  /**
+   * browsingContext.contextDestroyed — the tab/window closed (or navigated
+   * its top-level context away). Every session bound to the context is dead:
+   * drop it, drop the context<->tab mapping, and tell the relay.
+   */
+  function handleContextDestroyed(contextId) {
+    if (!contextId) return;
+    var tabId = tabIdForContext(contextId);
+    var dead = [];
+    _sessions.forEach(function(m, sid) { if (m.contextId === contextId) dead.push(sid); });
+    dead.forEach(function(sid) {
+      var m = _sessions.get(sid);
+      _sessions.delete(sid);
+      State.removeCDPClient(sid);
+      if (m && m.tabId != null) tabId = tabId != null ? tabId : m.tabId;
+    });
+    if (_contextTabs.has(contextId)) {
+      var t = _contextTabs.get(contextId);
+      _contextTabs.delete(contextId);
+      if (_tabContexts.get(t) === contextId) _tabContexts.delete(t);
+    }
+    _knownContexts.delete(contextId);
+    _windowContexts.delete(contextId);
+    _createdContexts.delete(contextId);
+    _unpairedContexts = _unpairedContexts.filter(function(e) { return e.contextId !== contextId; });
+    if (tabId != null) {
+      if (!isTabAttached(tabId)) State.removeAttachedTab(tabId);
+      if (State.getCurrentTabId() === tabId) State.setCurrentTabId(null);
+      if (dead.length) _sendTabDetached(tabId, 'target_closed');
+    }
+  }
+
   /** Full teardown when the BiDi socket drops. */
   function handleBidiDisconnected() {
+    // Every session id navigator holds is about to become unknown; tell the
+    // relay per tab so it re-attaches instead of replaying dead sessions.
+    var detachedTabs = [];
+    _sessions.forEach(function(m) {
+      var t = m.tabId != null ? m.tabId : _contextTabs.get(m.contextId);
+      if (t != null && detachedTabs.indexOf(t) < 0) detachedTabs.push(t);
+    });
     _sessions.clear();
     _contextTabs.clear();
     _tabContexts.clear();
@@ -278,8 +366,15 @@ var CDPSessionManager = (function() {
     _windowContexts.clear();
     _unpairedContexts = [];
     _stashedTabIds = [];
+    _createsInFlight = 0;
+    _createdContexts.clear();
     State.getAttachedTabIds().forEach(function(t) { State.removeAttachedTab(t); });
     State.getCDPClients().forEach(function(c) { State.removeCDPClient(c.id); });
+    // The "current tab" was a fallback target derived from a session that no
+    // longer exists; keeping it would route session-less commands to a tab
+    // nothing is attached to any more.
+    State.setCurrentTabId(null);
+    detachedTabs.forEach(function(t) { _sendTabDetached(t, 'bidi_disconnected'); });
   }
 
   return {
@@ -288,6 +383,11 @@ var CDPSessionManager = (function() {
     tabIdForContext: tabIdForContext,
     noteContextCreated: noteContextCreated,
     handleTabCreated: handleTabCreated,
+    handleTabRemoved: handleTabRemoved,
+    handleContextDestroyed: handleContextDestroyed,
+    beginCreate: beginCreate,
+    getCreatedContexts: getCreatedContexts,
+    endCreate: endCreate,
     isWindowContext: isWindowContext,
     createSession: createSession,
     findBySession: findBySession,

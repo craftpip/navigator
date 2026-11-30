@@ -159,6 +159,24 @@ describe("domain hints", () => {
     expect(findMatchingHints("https://other.com/x", hints)).toEqual([hints[2]]);
     expect(findMatchingHints("https://unknown.com/x", hints)).toEqual([]);
   });
+
+  it("matches path patterns case-insensitively (plan 83 §8)", () => {
+    const hint = { domain: "example.com", pathPattern: "/Docs/API/*", pageType: "docs" };
+    expect(findMatchingHints("https://example.com/docs/api/intro", [hint])).toEqual([hint]);
+    expect(findMatchingHints("https://example.com/DOCS/Api/Intro", [hint])).toEqual([hint]);
+    const deep = { domain: "example.com", pathPattern: "/Markets/**", pageType: "m" };
+    expect(findMatchingHints("https://example.com/markets/equity/x", [deep])).toEqual([deep]);
+  });
+
+  it("treats `*` as exactly one non-empty segment (plan 83 §8)", () => {
+    const profile = { domain: "github.com", pathPattern: "/*", pageType: "profile" };
+    expect(findMatchingHints("https://github.com/craftpip", [profile])).toEqual([profile]);
+    expect(findMatchingHints("https://github.com/", [profile])).toEqual([]);
+    expect(findMatchingHints("https://github.com/a/b", [profile])).toEqual([]);
+    const repo = { domain: "github.com", pathPattern: "/*/*", pageType: "repo" };
+    expect(findMatchingHints("https://github.com/a/b", [repo])).toEqual([repo]);
+    expect(findMatchingHints("https://github.com/a", [repo])).toEqual([]);
+  });
 });
 
 describe("validateHintRule", () => {
@@ -558,6 +576,55 @@ describe("validateHintRule flow and blocks", () => {
       { scope: "test" }
     );
     expect(errors.map((e) => e.field)).toContain("flow[0].url");
+  });
+
+  it("rejects navigate URLs that are not http(s) — file://, javascript:, data:, chrome: (plan 90 P1)", () => {
+    for (const url of ["file:///app/.env", " FILE:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "chrome://settings", "view-source:file:///app/.env"]) {
+      const { errors } = validateHintRule(
+        { flow: [{ action: "navigate", url, waitForSelector: "main" }, flowExtract] },
+        { scope: "test" }
+      );
+      expect(errors.map((e) => e.field), url).toContain("flow[0].url");
+    }
+    for (const url of ["/next", "https://example.com/a", "http://example.org/b?x=1"]) {
+      const { errors } = validateHintRule(
+        { flow: [{ action: "navigate", url, waitForSelector: "main" }, flowExtract] },
+        { scope: "test" }
+      );
+      expect(errors.map((e) => e.field), url).not.toContain("flow[0].url");
+    }
+  });
+
+  it("navigate capture builds the URL from the current page (plan 90 P2)", async () => {
+    const { expandFlowNavigateUrl } = await import("../src/domain-hints.js");
+    const step = { action: "navigate", url: "/gp/offer-listing/{{1}}", capture: "/dp/([A-Z0-9]{10})" };
+    expect(expandFlowNavigateUrl(step, "https://www.amazon.in/Logitech-H111/dp/B00Y4ORQ46/")).toBe("/gp/offer-listing/B00Y4ORQ46");
+    expect(expandFlowNavigateUrl(step, "https://www.amazon.in/dp/B0CHX1W1XY?th=1")).toBe("/gp/offer-listing/B0CHX1W1XY");
+    expect(() => expandFlowNavigateUrl(step, "https://www.amazon.in/s?k=headset")).toThrow(/did not match/);
+    expect(expandFlowNavigateUrl({ url: "/fixed" }, "https://x.test/a")).toBe("/fixed");
+  });
+
+  it("validates navigate capture and placeholders", () => {
+    const bad = validateHintRule({ flow: [{ action: "navigate", url: "/a/{{1}}", capture: "(", waitForSelector: "main" }, flowExtract] }, { scope: "test" });
+    expect(bad.errors.map((e) => e.field)).toContain("flow[0].capture");
+    const noCapture = validateHintRule({ flow: [{ action: "navigate", url: "/a/{{1}}", waitForSelector: "main" }, flowExtract] }, { scope: "test" });
+    expect(noCapture.errors.map((e) => e.message).join(" ")).toMatch(/no capture/);
+    const ok = validateHintRule({ flow: [{ action: "navigate", url: "/a/{{1}}", capture: "/p/(\\d+)", waitForSelector: "main" }, flowExtract] }, { scope: "test" });
+    expect(ok.errors.map((e) => e.field)).not.toContain("flow[0].url");
+    expect(ok.errors.map((e) => e.field)).not.toContain("flow[0].capture");
+  });
+
+  it("the shipped amazon.in hints validate and never navigate to a fixed product", async () => {
+    const fsMod = await import("node:fs");
+    const hintsFile = JSON.parse(fsMod.readFileSync(new URL("../domain-hints.json", import.meta.url), "utf8"));
+    const amazon = hintsFile.filter((h) => h.domain === "amazon.in");
+    expect(amazon.map((h) => h.pathPattern).sort()).toEqual(["/*/dp/*", "/dp/*"]);
+    for (const hint of amazon) {
+      expect(validateHintRule(hint, { scope: "static" }).errors).toEqual([]);
+      const nav = hint.flow.find((st) => st.action === "navigate");
+      expect(nav.url).not.toMatch(/B0[0-9A-Z]{8}/);
+      expect(nav.capture).toBeTruthy();
+    }
   });
 
   it("validates flowOptions.totalTimeoutMs cap and continueOnEmptyExtract type", () => {

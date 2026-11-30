@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { emptyHint, emptyFlowStep, hintKey, hintMeta, modeFromHint, DEFAULT_FORMATS, KEEP_TEST_TARGET_ID } from "./constants.js";
+import { emptyHint, emptyFlowStep, hintKey, hintMeta, modeFromHint, DEFAULT_FORMATS } from "./constants.js";
 import { formatLabel, postProcessorOptionLabel } from "../../lib/format.js";
 import { request } from "../../lib/request.js";
 import { HintFieldGroup, HintField, LineListEditor, UrlListEditor } from "./HintFields.jsx";

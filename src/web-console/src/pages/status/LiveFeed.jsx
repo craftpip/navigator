@@ -216,7 +216,7 @@ export function LiveFeed({ feed, enabledEngines, feedMaxHeight }) {
           </label>
         </span>
       }
-      style={feedMaxHeight ? { maxHeight: feedMaxHeight } : undefined}
+      style={feedMaxHeight ? { height: feedMaxHeight } : undefined}
     >
       {rows.length ? (
         <div className="feed">

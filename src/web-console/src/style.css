@@ -1,13 +1,13 @@
 :root {
-  --bg: #f3f4f6;
+  --bg: #f6f6f3;
   --panel: #fff;
-  --panel2: #f8f9fa;
-  --line: #d6d9de;
-  --line2: #e7e9ec;
-  --text: #202124;
-  --muted: #68707c;
-  --blue: #2563eb;
-  --blue-bg: #dbeafe;
+  --panel2: #f4f4f1;
+  --line: #dcdcd5;
+  --line2: #eaeae4;
+  --text: #15201a;
+  --muted: #5f6b62;
+  --blue: #0d442b; /* logo green (plan 93) */
+  --blue-bg: #e2ede5;
   --green: #166534;
   --green-bg: #dcfce7;
   --amber: #92400e;
@@ -29,15 +29,15 @@
   font-family: var(--sans);
 }
 html[data-theme="dark"] {
-  --bg: #101217;
-  --panel: #191c24;
-  --panel2: #1f232c;
-  --line: #303541;
-  --line2: #262b35;
-  --text: #e6e9ef;
-  --muted: #9aa3b2;
-  --blue: #7aa2ff;
-  --blue-bg: #22304a;
+  --bg: #111312;
+  --panel: #181b19;
+  --panel2: #1e2220;
+  --line: #313633;
+  --line2: #272b29;
+  --text: #e6ece5;
+  --muted: #9aa89e;
+  --blue: #8fd0aa; /* logo green, dark */
+  --blue-bg: #1a3426;
   --green: #6fd08c;
   --green-bg: #14371f;
   --amber: #e8b45a;
@@ -192,6 +192,13 @@ p,
   background: currentColor;
   display: inline-block;
 }
+.button.live-toggle .live-action {
+  margin-left: 2px;
+  padding-left: 7px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 500;
+}
 .button.live-toggle.paused {
   color: var(--amber);
 }
@@ -219,7 +226,7 @@ p,
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--panel);
-  color: var(--blue);
+  color: var(--text); /* plan 93: neutral buttons; logo green marks primary/selected only */
   cursor: pointer;
   text-decoration: none;
   font: 700 11px var(--sans);
@@ -227,7 +234,8 @@ p,
 }
 .button:hover:not(:disabled),
 .button-like:hover {
-  background: var(--blue-bg);
+  background: var(--panel2);
+  border-color: var(--muted);
 }
 .button:disabled {
   opacity: 0.55;
@@ -246,8 +254,8 @@ p,
 }
 html[data-theme="dark"] .button.primary,
 html[data-theme="dark"] .button.primary:hover:not(:disabled) {
-  background: #2563eb;
-  border-color: #2563eb;
+  background: #2e7d55;
+  border-color: #2e7d55;
 }
 .button.danger {
   color: var(--red);
@@ -1985,17 +1993,24 @@ html[data-theme="dark"] .mode-switch button.active {
   gap: 8px;
 }
 .manage {
-  overflow-x: auto;
+  min-width: 0;
 }
 .manage h2 {
   font: 700 13px var(--sans);
 }
+/* Save stays in reach while scrolling through the settings. */
 .manage-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 10px;
+  margin: 0 -14px 10px;
+  padding: 8px 14px;
   flex-wrap: wrap;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
 }
 .manage-message {
   font: 12px var(--sans);
@@ -2023,10 +2038,41 @@ html[data-theme="dark"] .mode-switch button.active {
   outline: none;
   border-color: var(--blue);
 }
+/* The page scrolls, not a box inside it: a window-high scroll box let the
+   browser list fill the view and hid the other 58 settings (plan 92 O1). */
 .manage-table-wrap {
-  max-height: calc(100vh - 190px);
-  overflow: auto;
+  overflow-x: auto;
   border-radius: 0 0 5px 5px;
+}
+.manage-index {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 10px;
+}
+.manage-index a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel2);
+  color: var(--text);
+  font: 600 11px var(--sans);
+  text-decoration: none;
+}
+.manage-index a:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.manage-index small {
+  color: var(--muted);
+  font: 400 10px var(--mono);
+}
+.manage-table tr.section {
+  scroll-margin-top: 64px;
 }
 .manage-table {
   width: 100%;
@@ -2534,24 +2580,34 @@ select.config-input option {
   font: 12px var(--sans);
 }
 .tool-groups {
+  /* Inline groups (plan 93): label then chips, all flowing on shared lines. */
   display: flex;
-  align-items: center;
-  gap: 4px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
   margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
 }
 .tool-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
 }
 .tool-group-tag {
+  margin-right: 2px;
   color: var(--muted);
-  font: 700 9px var(--sans);
-  letter-spacing: 1px;
+  font: 700 10px var(--sans);
+  letter-spacing: 0.8px;
   text-transform: uppercase;
-  margin: 0 3px;
-  opacity: 0.85;
+  cursor: default;
+}
+.tool-group-chips {
+  display: contents;
 }
 .tool-chip {
   height: 22px;
@@ -2563,6 +2619,9 @@ select.config-input option {
   cursor: pointer;
   font: 600 11px var(--mono);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background 0.12s, color 0.12s;
 }
 .tool-chip:hover {
@@ -2779,7 +2838,8 @@ select.config-input option {
   min-height: 140px;
   max-height: 32vh;
 }
-.response .svg-preview svg {
+.response .svg-preview svg,
+.response .svg-preview img {
   display: block;
   max-width: 100%;
   height: auto;
@@ -3138,22 +3198,40 @@ select.config-input option {
 }
 .api-key-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) 150px minmax(210px, 1.25fr) 1fr 116px;
+  grid-template-columns: minmax(160px, 1fr) 150px minmax(210px, 1.25fr) minmax(0, 1fr) 140px;
   align-items: center;
   gap: 10px;
   min-height: 42px;
   padding: 6px 8px;
-  border-top: 1px solid var(--line);
   font: 11px var(--sans);
 }
-.api-key-row:first-child {
-  border-top: 0;
+/* Each key is a wrap: the five-column row, then (system keys) a note below
+   it, outside the grid, so it never pushes cells out of their columns. */
+.api-key-row > * {
+  min-width: 0;
+}
+.api-key-row-wrap {
+  border-top: 1px solid var(--line);
 }
 .api-key-row b,
-.api-key-row code {
+.api-key-row code,
+.api-key-row small {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.api-key-system-badge {
+  margin-left: 8px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--muted);
+  font: 400 10px var(--sans);
+}
+.api-key-system-note {
+  padding: 0 8px 8px;
+  color: var(--muted);
+  font: 10px var(--sans);
 }
 .api-key-row code {
   color: var(--text);
@@ -3173,24 +3251,18 @@ select.config-input option {
 .api-key-heading span:last-child {
   text-align: right;
 }
-.api-key-row .button {
-  justify-self: end;
-}
 .api-key-row-actions {
   display: flex;
   gap: 6px;
   justify-content: flex-end;
 }
 .api-key-row-actions .button {
-  justify-self: auto;
   white-space: nowrap;
 }
 .api-key-row small {
-  display: flex;
-  gap: 6px;
+  display: block;
   color: var(--muted);
   font: 10px var(--sans);
-  white-space: nowrap;
 }
 .api-key-tools {
   margin: -2px 0 10px;
@@ -3313,7 +3385,8 @@ select.config-input option {
   .api-key-heading span:nth-child(3),
   .api-key-heading span:nth-child(4),
   .api-key-heading span:nth-child(5),
-  .api-key-row code {
+  .api-key-row code,
+  .api-key-row small {
     display: none;
   }
 }
@@ -3488,7 +3561,7 @@ select.config-input option {
 }
 .hints-row {
   display: grid;
-  grid-template-columns: 28px 180px 120px 160px 1fr 56px auto;
+  grid-template-columns: 28px 180px 120px 160px minmax(0, 1fr) 64px 132px;
   align-items: center;
   gap: 10px;
   min-height: 40px;
@@ -3560,8 +3633,9 @@ select.config-input option {
   border-left: 0;
 }
 .hint-tabs button.active {
-  background: var(--blue-bg);
-  color: var(--blue);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--blue);
 }
 .hint-form {
   display: flex;
@@ -3615,11 +3689,12 @@ select.config-input option {
   padding-bottom: 8px;
 }
 .hint-group-accent {
-  border: 1px solid var(--blue);
-  background: var(--blue-bg);
+  /* Neutral container (plan 93: logo green only marks selection, not areas). */
+  border: 1px solid var(--line);
+  background: var(--panel);
 }
 .hint-group-accent legend {
-  color: var(--blue);
+  color: var(--text);
 }
 .hint-field {
   display: flex;
@@ -3962,7 +4037,7 @@ select.config-input option {
 }
 .hint-step-action {
   font: 700 11px var(--sans);
-  color: var(--blue);
+  color: var(--text);
 }
 .hint-step-controls {
   display: flex;
@@ -4025,12 +4100,14 @@ select.config-input option {
   color: var(--muted);
 }
 .hint-mode-switch button.active {
-  border-color: var(--blue);
-  background: var(--blue-bg);
-  color: var(--blue);
+  border-color: var(--text);
+  box-shadow: 0 0 0 1px var(--blue);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--blue);
 }
 .hint-mode-switch button.active em {
-  color: var(--blue);
+  color: var(--muted);
 }
 .hints-test-pane {
   position: sticky;
@@ -4118,8 +4195,9 @@ select.config-input option {
   color: var(--blue);
 }
 .hint-output-tabs button.active {
-  background: var(--blue-bg);
-  color: var(--blue);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--blue);
 }
 .hint-output-html {
   font: 12px var(--sans);
@@ -4220,3 +4298,107 @@ select.config-input option {
 html[data-theme="dark"] .app select {
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa3b2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
+
+/* Plan 92 — engine rows: details on demand; errors: newest first, rest on demand. */
+.engine-details-toggle {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue);
+  cursor: pointer;
+  font: 600 10px var(--sans);
+}
+.engine-details-toggle:hover {
+  text-decoration: underline;
+}
+.logs-more {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+.attention.partial-load {
+  border-color: var(--line2);
+}
+.manage-detected {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--blue);
+  border-radius: 4px;
+  background: var(--panel2);
+  font: 12px var(--sans);
+}
+
+/* ---- Status page compaction (plan 93) ---- */
+.runtime-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.runtime-cell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 8px 14px;
+}
+.runtime-cell + .runtime-cell { border-left: 1px solid var(--line2); }
+.runtime-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.runtime-label { color: var(--muted); font: 700 10px var(--sans); letter-spacing: 0.6px; text-transform: uppercase; }
+.runtime-value { color: var(--text); font: 700 14px var(--sans); }
+.runtime-cell.warn .runtime-value { color: var(--yellow, #b7791f); }
+.runtime-detail { color: var(--muted); font: 11px var(--sans); }
+.runtime-trend { flex: 1; min-width: 60px; max-width: 140px; height: 22px; margin-left: auto; overflow: hidden; }
+/* Fixed height so the strip does not change size when the sparkline replaces the "collecting" placeholder. */
+.runtime-trend .trend { display: flex; align-items: center; justify-content: flex-end; height: 22px; min-height: 0; margin: 0; padding: 0; border: 0; background: none; }
+.runtime-trend .trend > span:first-child { display: none; }
+.runtime-trend .trend > span { font: 10px/22px var(--sans); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.runtime-trend .trend svg { display: block; flex: 1; width: 100%; height: 22px; }
+@media (max-width: 900px) {
+  .runtime-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .runtime-cell:nth-child(3) { border-left: 0; }
+  .runtime-cell:nth-child(n + 3) { border-top: 1px solid var(--line2); }
+}
+@media (max-width: 480px) {
+  .runtime-strip { grid-template-columns: 1fr; }
+  .runtime-cell + .runtime-cell { border-left: 0; border-top: 1px solid var(--line2); }
+}
+/* One-line engine rows: name, state and metrics share a line. */
+/* Engine rows as fixed columns (plan 93): every value sits in the same place on every row. */
+.engine-row {
+  grid-template-columns: 18px minmax(120px, 1fr) 118px 44px 58px 40px 52px 86px;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 4px;
+  padding: 6px 0;
+}
+.engine-row.engine-head {
+  padding: 0 0 4px;
+  border-bottom: 1px solid var(--line2);
+  color: var(--muted);
+  font: 700 10px var(--sans);
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+.engine-head + .engine-row { border-top: 0; }
+.engine-row .num { text-align: right; font-variant-numeric: tabular-nums; }
+.engine-name { min-width: 0; gap: 6px; }
+.engine-name .engine-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.engine-col { color: var(--muted); font: 11px var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.engine-col.num { color: var(--text); font-weight: 600; }
+.engine-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; overflow: visible; }
+.engine-actions .engine-details-toggle { margin-left: 0; }
+.engine-span { grid-column: 2 / -1; }
+.engine-row .ordering-factors { margin-top: 0; }
+@media (max-width: 640px) {
+  .engine-row { grid-template-columns: 18px minmax(0, 1fr) 40px 40px 52px; column-gap: 8px; }
+  .engine-row > :nth-child(3), .engine-row > :nth-child(5), .engine-row > :nth-child(7) { display: none; }
+  .engine-name .pill { display: none; } /* the status dot carries the state on a phone */
+  .engine-actions .engine-reset { display: none; }
+}
+/* Search engines keeps its natural height; Live activity is given exactly that
+   height by syncFeedHeight (stretching both would feed back and grow forever). */
+.engine-activity { align-items: start; }

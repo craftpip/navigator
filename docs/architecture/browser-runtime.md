@@ -52,6 +52,14 @@ auth_pending ──valid PIN──→ connected ──disconnect──→ discon
 - Liveness is a 15s server-side interval; a silent extension is closed rather than left half-connected.
 - Forgetting and removing are different actions: `forget()` drops the pairing but keeps the browser listed (so it can re-pair), while `remove()` deletes the entry and its owner-written description entirely. Both are exposed on the console.
 
+### Shared sessions and lost contexts
+
+The extension attaches one `chrome.debugger` session per tab, and every gateway client shares it. The relay keeps the map from that session to its tab, and it is the only thing that routes the session's **events** (`Runtime.executionContextCreated`, `Page.frameNavigated`, lifecycle) back to the client that holds the tab. So the map is cleared only when the session or the tab is really gone ("Tab not attached", "Target closed", "Session closed", or the extension's `tab_detached`). "Cannot find context with specified id" and "Execution context was destroyed" are not on that list: they only mean a command named an execution context that a navigation replaced. Clearing the map for them once orphaned the session's events (plan 88). Commands still worked, but puppeteer never learned about the new context, so every later evaluate on the tab waited forever and its URL and title froze in `Target.getTargets`.
+
+Navigator dials its own gateway over loopback (`internalGatewayUrl`), never through the public `MCP_API_HOST`. The server listens on `0.0.0.0`, and a host firewall can block a container from reaching the host's own LAN address.
+
+When the extension's link drops and comes back, navigator's puppeteer connection to the gateway is replaced. Devtools handles made on the old connection are detected (`browser.connected === false`) and re-bound to the same real tab on the new connection under the id the caller uses. A load navigator started that the drop cut off is stopped first over the relay's raw channel, because a pending navigation blocks puppeteer from setting the page up again.
+
 ### Effective browser list
 
 `_effectiveAddOns()` (`src/browser.js`) is the single merged view that routing, `list_browsers`, health, and stats all read — configured add-ons in `BROWSERS` order, then live registry entries merged by name:
@@ -71,6 +79,8 @@ Staleness is surfaced rather than hidden: `Target.getTargets` marks each relay r
 `BROWSER_OP_TIMEOUT_MS` is the *headless* baseline. A relay round-trip crosses puppeteer → `/relay` gateway → extension WebSocket → `chrome.debugger` and back, so `user`-owned browsers get a ×3 multiplier (`RELAY_TIMEOUT_MULTIPLIER`) through `opTimeoutMsForOwnership()` / `browserOpTimeoutMs()`, keyed off `browserOwnership()` — the same single source as the ownership labels in `list_browsers` and `Target.getTargets`. Name-keyed callers use `BrowserManager.opTimeoutMs(name)` / `ownershipOf(name)`; the devtools dispatcher deadline is ownership-aware per target.
 
 Two bounds keep the bigger relay budget from becoming "wait longer": `web_fetch` on a relay is capped at a 15s step / 30s total (`RELAY_ABSOLUTE_STEP_MS` / `RELAY_ABSOLUTE_TOTAL_MS`, measured from operation start), so a hung round-trip fails fast instead of pinning the Live feed to "running"; `closeTarget` on a user target waits at most 8s (`RELAY_CLOSE_TIMEOUT_MS`) for the detach confirmation and otherwise returns `unknown_after_dispatch` — the Chrome extension never pushes a close notification on its own (it has no `chrome.tabs.onRemoved` listener), so an unbounded wait would hang to the MCP ceiling.
+
+Devtools steps (load wait, expression, screenshot, element work) on a relay tab end before the relay's own 60 s reply deadline (`RELAY_COMMAND_TIMEOUT_MS` − 2 s), so the step is named in the error and its cancellation runs, instead of the relay's generic "timed out on the browser". A cancellable step (load wait, expression) also registers how to stop itself. If the whole call times out first, the dispatcher runs that cancel, so no tab stays busy after its call has answered. The cancel is `Page.stopLoading`, or `Runtime.terminateExecution` on navigator's own browsers, where on relay tabs V8's evaluate `timeout` does the job.
 
 ## Page Slots and Search Windows
 

@@ -49,7 +49,7 @@ importScripts('features/badge.js');
         // The durable connection intent lives in storage (survives
         // service-worker termination); in-memory State is ephemeral.
         Config.getPendingConnecting(function(pending) {
-          chrome.storage.local.get(['serverUrl', 'browserName', 'browserDescription', 'autoConnect', 'sessionToken'], function(result) {
+          chrome.storage.local.get(['serverUrl', 'browserName', 'browserDescription', 'autoConnect'], function(result) {
             if (pending.pending) {
               // A connect was in flight (or the popup closed during it).
               // Restore the attempted values + spinner from the durable flag.
@@ -82,6 +82,9 @@ importScripts('features/badge.js');
 
             // First assemble attached pages, then list all tabs
             var buildSnapshot = function() {
+              // "Paired" means paired with the server in the URL field — a
+              // token from another navigator does not count (plan 86).
+              Config.getSessionTokenFor(state.serverUrl || result.serverUrl || '', function(sessionToken) {
               chrome.tabs.query({}, function(tabs) {
                 var all = (tabs || []).map(function(tab) {
                   return {
@@ -104,13 +107,14 @@ importScripts('features/badge.js');
                   serverUrl: state.serverUrl || result.serverUrl || '',
                   browserName: state.browserName || result.browserName || '',
                   autoConnect: result.autoConnect !== false,
-                  paired: !!result.sessionToken,
-                  hasToken: !!result.sessionToken,
+                  paired: !!sessionToken,
+                  hasToken: !!sessionToken,
                   connectedAt: State.getConnectedAt(),
                   cdpClients: State.getCDPClients(),
                   attachedPages: all.filter(function(t) { return t.attached; }),
                   tabs: all
                 });
+              });
               });
             };
 
@@ -292,15 +296,14 @@ importScripts('features/badge.js');
         // commit it before connecting — otherwise a suspension between the
         // popup save and the handshake would drop it from the hello.
         Config.saveBrowserDescription(pending.browserDescription, function() {
-          Config.getSessionToken(function(token) {
-            // No token yet → this was a first-time pairing; pass the URL through
-            // so connect() doesn't rely on saved serverUrl alone.
-            if (!token && pending.serverUrl) {
-              ConnectionManager.connect({ serverUrl: pending.serverUrl });
-            } else {
-              ConnectionManager.connect();
-            }
-          });
+          // Dial the server the user was connecting to: the worker may have
+          // died before the 'connect' handler saved that URL. connect() looks
+          // up the token bound to that server itself (plan 86).
+          if (pending.serverUrl) {
+            ConnectionManager.connect({ serverUrl: pending.serverUrl });
+          } else {
+            ConnectionManager.connect();
+          }
         });
       });
     }
