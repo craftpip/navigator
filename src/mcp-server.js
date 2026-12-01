@@ -27,7 +27,7 @@ import { browserOpenAndExtract, browserSearch, browserCaptureScreenshot, browser
 import { getActivityTrend, getMcpCallForActivity, getPageOpDetail, getRecentActivity, getSearchDetail, recordActivityEvent, recordMcpCall, recordPageOp, recordPageOpStart } from "./activity.js";
 import { mcpCallContext } from "./activity.js";
 import { createMcpApiKey, getUsageTotals, incrementUsageTotal, initDb, initializeMcpApiKeys, listMcpApiKeys, renameMcpApiKey, revokeMcpApiKey, setMcpApiKeyTools, setMcpApiKeyBrowsers, setMcpApiKeyMcpBrowsers } from "./db.js";
-import { devtoolsToolDefinitions, formatDevtoolsToolResponse, handleDevtoolsToolCall, captureTargetScreenshot, getDevtoolsCounters, createTarget, closeTarget, getPageContent, navigatePage, listTargets, getTargetState, getLastUsedBackend, releaseTargetsByBackend } from "./devtools.js";
+import { devtoolsToolDefinitions, formatDevtoolsToolResponse, handleDevtoolsToolCall, captureTargetScreenshot, getDevtoolsCounters, createTarget, closeTarget, getPageContent, navigatePage, listTargets, getTargetState, getLastUsedBackend, releaseTargetsByBackend, persistRememberedTabs } from "./devtools.js";
 import { transform as asciiTransform } from "./ascii.js";
 import { SAMPLE_PIXELS_CODE, asciiGridDims } from "./pixel-sampler.js";
 import { svgExtractor, capturePageAsSvg } from "./svg.js";
@@ -5410,6 +5410,12 @@ async function shutdownWithExit(exitCode, context = {}) {
   if (Object.keys(context).length) {
     logEvent("shutdown", context);
   }
+
+  // Save the open agent tabs before disconnecting, so the next start can
+  // re-bind or close them instead of leaving them open for good.
+  try {
+    persistRememberedTabs();
+  } catch {}
 
   try {
     await manager.shutdown();

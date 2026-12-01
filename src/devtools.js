@@ -11,6 +11,7 @@ import { assertAllowedUrl, assertAllowedCdpCommand, assertTabScopedCdpCommand } 
 import { PageCapture } from "./page-capture.js";
 import { parseViewportArg, ViewportOverride } from "./viewport.js";
 import { clearTab, touchTab } from "./tab-timers.js";
+import { loadRememberedTabs, saveRememberedTabs } from "./tab-memory.js";
 import { relayServer, RELAY_COMMAND_TIMEOUT_MS } from "./relay-server.js";
 import { parseCropArgs, expandAndClampRect, isValidCropRect, resolveCropRectInPage } from "./crop.js";
 
@@ -126,6 +127,7 @@ class TargetRegistry {
   add(state) {
     this.#tombstones.delete(state.targetId);
     this.#live.set(state.targetId, state);
+    schedulePersistTabs();
   }
 
   /** Drop our handle without tombstoning (adopted user tabs, page close events). */
@@ -133,6 +135,7 @@ class TargetRegistry {
     const state = this.#live.get(targetId);
     this.#live.delete(targetId);
     if (state) clearTab(state.backend, targetId);
+    if (state) schedulePersistTabs();
     return state || null;
   }
 
@@ -165,6 +168,7 @@ class TargetRegistry {
   touch(state) {
     state.lastActiveAt = new Date().toISOString();
     touchTab(state.backend, state.targetId);
+    schedulePersistTabs();
   }
 }
 
@@ -526,6 +530,11 @@ export async function getTargetState(targetId, access = {}) {
     assertBackendAllowed(existing.backend, allowed);
     registry.touch(existing);
     return existing;
+  }
+  ensureRememberedTabsLoaded();
+  if (restorableTabs.has(tid)) {
+    const restored = await restoreRememberedTab(tid, allowed);
+    if (restored) return restored;
   }
   const tombstone = registry.tombstone(tid);
   if (tombstone) throw closedTargetError(tid, tombstone);
@@ -1287,53 +1296,187 @@ async function clickAt(page, x, y, { button = "left", count = 1 } = {}) {
 let inactivityInterval = null;
 
 /**
- * Agent tabs whose puppeteer connection dropped before the reaper closed them.
- * The tab itself is still open in the browser (a CDP add-on such as
- * cloakbrowser keeps its tabs across a dropped client), and page.close() on
- * the dead handle does nothing, so the tab is closed by its real target id on
- * a fresh connection. Keyed by real target id; retried on later ticks while
- * the browser is unreachable.
+ * Agent tabs navigator can no longer reach through a live handle, still open
+ * in their browser: the puppeteer connection dropped before the reaper closed
+ * them (page.close() on the dead handle does nothing), or navigator restarted
+ * while they were open. Each is closed by its real target id on a fresh
+ * connection. Keyed by real target id; retried on later ticks while the
+ * browser is unreachable, and remembered across restarts until closed.
  */
 const orphanedTabs = new Map();
 const ORPHAN_CLOSE_ATTEMPTS = 20; // 20 ticks x 30 s = 10 min of retries
 
-function queueOrphanClose(state) {
-  const rid = realTargetId(state);
-  if (!rid || orphanedTabs.has(rid)) return;
-  orphanedTabs.set(rid, { targetId: state.targetId, backend: state.backend, attempts: 0, busy: false });
+function queueOrphanClose({ targetId, backend, realId, lastActiveAt }) {
+  if (!realId || orphanedTabs.has(realId)) return;
+  orphanedTabs.set(realId, { targetId, backend, lastActiveAt, attempts: 0, busy: false });
+  schedulePersistTabs();
+}
+
+/**
+ * attachToExistingTarget only searches browsers navigator is connected to, and
+ * a CDP add-on (cloakbrowser, lightpanda) is dialled lazily: right after a
+ * restart there is no connection yet, so the search would find nothing and the
+ * tab would wrongly look gone. Dial it first. Relay browsers connect on their
+ * own (the extension dials in), so they are left alone.
+ */
+async function connectBackendForSearch(manager, backend) {
+  try {
+    const entry = typeof manager?._findAddOnByName === "function"
+      ? manager._findAddOnByName(backend)
+      : manager?._effectiveAddOns?.().find((b) => b.name === backend);
+    if (!entry || entry.type === "navigator-cdp" || !entry.cdpUrl) return;
+    if (typeof manager._ensureAddOnConnection === "function") await manager._ensureAddOnConnection(entry);
+  } catch {
+    // unreachable right now; the search below reports it
+  }
 }
 
 async function closeOrphanedTab(rid, entry) {
   entry.busy = true;
   entry.attempts += 1;
+  let done = false;
   try {
     const manager = await getBrowserManager();
+    await connectBackendForSearch(manager, entry.backend);
     const found = await manager.attachToExistingTarget(rid, {
       allowedBackends: new Set([String(entry.backend || "").toLowerCase()])
     });
     if (found?.page && !found.page.isClosed()) {
       await found.page.close();
-      orphanedTabs.delete(rid);
-      console.error(`🧹  devtools target ${entry.targetId}: closed tab ${rid} on ${entry.backend} left open by a dropped connection`);
-      return;
-    }
-    // Every searched browser said the tab does not exist: nothing left to close.
-    if (found && found.notFound === true) {
-      orphanedTabs.delete(rid);
-      return;
+      done = true;
+      console.error(`🧹  devtools target ${entry.targetId}: closed idle tab ${rid} on ${entry.backend} that navigator had lost its handle to`);
+    } else if (found && found.notFound === true) {
+      // Every searched browser said the tab does not exist: nothing to close.
+      done = true;
     }
   } catch {
     // browser unreachable right now; retried on a later tick
   } finally {
     entry.busy = false;
   }
-  if (entry.attempts >= ORPHAN_CLOSE_ATTEMPTS) {
+  if (!done && entry.attempts >= ORPHAN_CLOSE_ATTEMPTS) {
+    done = true;
+    console.error(`⚠️  devtools target ${entry.targetId}: gave up closing tab ${rid} on ${entry.backend}`);
+  }
+  if (done) {
     orphanedTabs.delete(rid);
-    console.error(`⚠️  devtools target ${entry.targetId}: gave up closing tab ${rid} on ${entry.backend} after its connection dropped`);
+    schedulePersistTabs();
   }
 }
 
+/**
+ * Tabs remembered from before a restart that no handle owns yet. An agent
+ * using the id re-binds it (restoreRememberedTab); otherwise the reaper
+ * closes it once idle, counting the downtime as idle time.
+ */
+const restorableTabs = new Map();
+let rememberedTabsLoaded = false;
+let persistTimer = null;
+const PERSIST_DEBOUNCE_MS = 1000;
+
+/** Agent tabs on a browser that outlives navigator; the builtin Chromium dies with it. */
+function rememberable(state) {
+  return state && !state.adopted && state.backend && state.backend !== "chromium";
+}
+
+function rememberedRecords() {
+  const records = new Map();
+  for (const [targetId, rec] of restorableTabs) records.set(targetId, rec);
+  for (const [realId, entry] of orphanedTabs) {
+    records.set(entry.targetId, { targetId: entry.targetId, backend: entry.backend, realId, lastActiveAt: entry.lastActiveAt });
+  }
+  for (const state of registry.values()) {
+    if (!rememberable(state)) continue;
+    const realId = realTargetId(state);
+    if (!realId) continue;
+    records.set(state.targetId, {
+      targetId: state.targetId,
+      backend: state.backend,
+      realId,
+      lastActiveAt: state.lastActiveAt,
+      createdAt: state.createdAt,
+      sourceUrl: state.sourceUrl || ""
+    });
+  }
+  return [...records.values()];
+}
+
+function ensureRememberedTabsLoaded() {
+  if (rememberedTabsLoaded) return true;
+  const records = loadRememberedTabs();
+  if (records === null) return false; // database not ready yet
+  rememberedTabsLoaded = true;
+  for (const rec of records) {
+    if (registry.has(rec.targetId)) continue;
+    restorableTabs.set(rec.targetId, rec);
+  }
+  if (restorableTabs.size) {
+    console.error(`💾  devtools: ${restorableTabs.size} tab(s) remembered from before the restart: ${[...restorableTabs.keys()].join(", ")}`);
+  }
+  return true;
+}
+
+export function persistRememberedTabs() {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+  if (!ensureRememberedTabsLoaded()) return false; // never overwrite records not read yet
+  return saveRememberedTabs(rememberedRecords());
+}
+
+function schedulePersistTabs() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => { persistTimer = null; persistRememberedTabs(); }, PERSIST_DEBOUNCE_MS);
+  persistTimer.unref?.();
+}
+
+/** Re-bind a tab remembered from before a restart to a handle under its old id. */
+async function restoreRememberedTab(tid, allowed) {
+  const rec = restorableTabs.get(tid);
+  assertBackendAllowed(rec.backend, allowed);
+  const manager = await getBrowserManager();
+  await connectBackendForSearch(manager, rec.backend);
+  let found = null;
+  try {
+    found = await manager.attachToExistingTarget(rec.realId, {
+      allowedBackends: new Set([String(rec.backend).toLowerCase()])
+    });
+  } catch (error) {
+    throw new TargetAdoptionError(tid, rec.backend, `navigator restarted and re-attaching its tab failed: ${error?.message || error}`);
+  }
+  if (!found?.page || found.page.isClosed()) {
+    if (!found) {
+      throw new TargetAdoptionError(tid, rec.backend, "navigator restarted and its browser is not reachable yet");
+    }
+    if (found.failure && found.notFound !== true) {
+      throw new TargetAdoptionError(tid, rec.backend, `navigator restarted and re-attaching its tab failed: ${found.failure}`);
+    }
+    restorableTabs.delete(tid);
+    schedulePersistTabs();
+    return null; // the tab is gone: fall through to "unknown target"
+  }
+  restorableTabs.delete(tid);
+  const state = {
+    targetId: tid,
+    backend: rec.backend,
+    page: found.page,
+    consoleMessages: [],
+    networkRequests: [],
+    createdAt: rec.createdAt || new Date().toISOString(),
+    lastActiveAt: new Date().toISOString(),
+    lastTitle: "",
+    viewport: null,
+    ownership: targetOwnership(manager, rec.backend),
+    sourceUrl: rec.sourceUrl || ""
+  };
+  installPageObservers(state);
+  registry.add(state);
+  touchTab(rec.backend, tid);
+  void refreshTitle(state);
+  console.error(`🔁  devtools target ${tid} re-bound to tab ${rec.realId} on ${rec.backend} after a restart`);
+  return state;
+}
+
 export function runInactivityTick(now = Date.now()) {
+  ensureRememberedTabsLoaded();
   for (const [targetId, state] of [...registry.entries()]) {
     // A dropped connection makes puppeteer report the page closed although the
     // tab is still open in the browser. Keep such agent handles (a later call
@@ -1348,12 +1491,21 @@ export function runInactivityTick(now = Date.now()) {
     if (now - lastActive >= INACTIVITY_TIMEOUT_MS) {
       devtoolsCounters.targetsInactivityClosed += 1;
       if (lost) {
+        const realId = realTargetId(state);
         registry.retire(targetId, "inactivity", { closePage: false });
-        queueOrphanClose(state);
+        queueOrphanClose({ targetId, backend: state.backend, realId, lastActiveAt: state.lastActiveAt });
       } else {
         // Adopted handles are only released (never closes the user's real tab).
         registry.retire(targetId, "inactivity");
       }
+    }
+  }
+  for (const [targetId, rec] of [...restorableTabs]) {
+    const lastActive = new Date(rec.lastActiveAt).getTime() || 0;
+    if (now - lastActive >= INACTIVITY_TIMEOUT_MS) {
+      restorableTabs.delete(targetId);
+      devtoolsCounters.targetsInactivityClosed += 1;
+      queueOrphanClose(rec);
     }
   }
   for (const [rid, entry] of orphanedTabs) {
